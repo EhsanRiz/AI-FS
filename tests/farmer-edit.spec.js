@@ -4,11 +4,17 @@
    what the app actually offers, and to whom. */
 const { test, expect, BOOT, SITE } = require('./support/app-fixture');
 
-const FARMER = BOOT.farmers[0];          // Bokang Khutlisi, site 1
+const FARMER = BOOT.farmers[0];          // Bokang Khutlisi, site 1 — pre-loaded
+const OWN = { id: 'bbbbbbbb-0000-4000-8000-000000000001', site_id: 1,
+              name: 'Palesa Mokoena', village: 'Thebesoa', source: 'fs_registered' };
 
 function roleBoot(role) {
   return Object.assign({}, BOOT, {
-    supervisor: Object.assign({}, BOOT.supervisor, { role: role })
+    supervisor: Object.assign({}, BOOT.supervisor, { role: role }),
+    // the fixture's farmers come from the workbook, so mark them as such
+    farmers: BOOT.farmers.map(function (f) {
+      return Object.assign({}, f, { source: 'profiled' });
+    }).concat([OWN])
   });
 }
 
@@ -34,28 +40,42 @@ async function onFarmers(page, boot, calls) {
 }
 
 test.describe('a Field Supervisor editing farmer details', () => {
-  test('can open an existing farmer and change their details', async ({ page }) => {
+  test('can fix a farmer they registered themselves', async ({ page }) => {
     const calls = [];
     await onFarmers(page, roleBoot('supervisor'), calls);
 
-    await page.click('[data-editfarmer="' + FARMER.id + '"]');
+    await page.click('[data-editfarmer="' + OWN.id + '"]');
     await page.waitForSelector('#efName');
 
     // the form opens holding what is already on file, not blank
-    expect(await page.inputValue('#efName')).toBe(FARMER.name);
-    expect(await page.inputValue('#efVillage')).toBe(FARMER.village);
+    expect(await page.inputValue('#efName')).toBe(OWN.name);
+    expect(await page.inputValue('#efVillage')).toBe(OWN.village);
 
     await page.fill('#efVillage', 'Ha Nkhokho');
     await page.fill('#efPhone', '58001234');
-    await page.click('[data-savefarmer="' + FARMER.id + '"]');
+    await page.click('[data-savefarmer="' + OWN.id + '"]');
 
     await expect.poll(() => calls.length).toBeGreaterThan(0);
     const sent = calls[0].p_farmer;
-    expect(sent.id).toBe(FARMER.id);          // an edit, not a new farmer
+    expect(sent.id).toBe(OWN.id);             // an edit, not a new farmer
     expect(sent.village).toBe('Ha Nkhokho');
     expect(sent.phone).toBe('58001234');
     expect(sent.site_id).toBe(SITE.id);
+    // an FS never carries the survey baseline, even by accident
+    expect(sent.crops).toBeUndefined();
+    expect(sent.field_size).toBeUndefined();
   });
+
+  test('is NOT offered an edit on a pre-loaded farmer, but can still visit them',
+    async ({ page }) => {
+      const calls = [];
+      await onFarmers(page, roleBoot('supervisor'), calls);
+
+      await expect(page.locator('[data-editfarmer="' + FARMER.id + '"]')).toHaveCount(0);
+      await expect(page.locator('[data-editfarmer="' + OWN.id + '"]')).toHaveCount(1);
+      // losing the edit must not cost them the way to record a visit
+      await expect(page.locator('a[href*="farmer=' + FARMER.id + '"]')).toHaveCount(1);
+    });
 
   test('is offered the edit only for farmers at their own station', async ({ page }) => {
     const boot = roleBoot('supervisor');
@@ -67,7 +87,7 @@ test.describe('a Field Supervisor editing farmer details', () => {
     await onFarmers(page, boot, calls);
 
     // the Farmers tab is scoped to the stations they capture at
-    await expect(page.locator('[data-editfarmer="' + FARMER.id + '"]')).toHaveCount(1);
+    await expect(page.locator('[data-editfarmer="' + OWN.id + '"]')).toHaveCount(1);
     await expect(page.locator('[data-editfarmer="cccccccc-0000-4000-8000-000000000001"]'))
       .toHaveCount(0);
   });
@@ -82,11 +102,43 @@ test.describe('a Field Supervisor editing farmer details', () => {
   test('cancel closes the form without sending anything', async ({ page }) => {
     const calls = [];
     await onFarmers(page, roleBoot('supervisor'), calls);
-    await page.click('[data-editfarmer="' + FARMER.id + '"]');
+    await page.click('[data-editfarmer="' + OWN.id + '"]');
     await page.waitForSelector('#efName');
     await page.fill('#efVillage', 'typed then abandoned');
     await page.click('[data-canceledit="1"]');
     await expect(page.locator('#efName')).toHaveCount(0);
     expect(calls).toEqual([]);
+  });
+
+  test('a manager can edit a pre-loaded farmer, including the survey fields',
+    async ({ page }) => {
+      const calls = [];
+      await onFarmers(page, roleBoot('manager'), calls);
+
+      await page.click('[data-editfarmer="' + FARMER.id + '"]');
+      await page.waitForSelector('#efCrops');          // only a manager sees these
+
+      await page.fill('#efCrops', 'Cabbage, Maize');
+      await page.fill('#efFieldSize', '2.5 Acres');
+      await page.selectOption('#efProduction', 'H+A');
+      await page.fill('#efSystem', 'Open Fields');
+      await page.click('[data-savefarmer="' + FARMER.id + '"]');
+
+      await expect.poll(() => calls.length).toBeGreaterThan(0);
+      const sent = calls[0].p_farmer;
+      expect(sent.id).toBe(FARMER.id);
+      expect(sent.crops).toBe('Cabbage, Maize');
+      expect(sent.field_size).toBe('2.5 Acres');
+      expect(sent.production).toBe('H+A');
+      expect(sent.system).toBe('Open Fields');
+    });
+
+  test('a Field Supervisor is never shown the survey fields', async ({ page }) => {
+    const calls = [];
+    await onFarmers(page, roleBoot('supervisor'), calls);
+    await page.click('[data-editfarmer="' + OWN.id + '"]');
+    await page.waitForSelector('#efName');
+    await expect(page.locator('#efCrops')).toHaveCount(0);
+    await expect(page.locator('#efFieldSize')).toHaveCount(0);
   });
 });

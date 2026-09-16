@@ -76,8 +76,14 @@ function farmers() {
   S.regQueue.forEach(function (r) {
     var base = map[r.id];
     if (!base) order.push(r.id);
+    // a pending edit overlays the cached copy; anything it does not carry is
+    // kept from the server record, so field size and crops do not disappear
     map[r.id] = { id: r.id, site_id: r.site_id, name: r.name, village: r.village, gender: r.gender,
-                  age: r.age, phone: r.phone, production: base ? base.production : null,
+                  age: r.age, phone: r.phone,
+                  production: r.production !== undefined ? r.production : (base ? base.production : null),
+                  field_size: r.field_size !== undefined ? r.field_size : (base ? base.field_size : null),
+                  crops: r.crops !== undefined ? r.crops : (base ? base.crops : null),
+                  system: r.system !== undefined ? r.system : (base ? base.system : null),
                   source: base ? base.source : 'fs_registered',
                   _state: r.state !== 'synced' ? r.state : null };
   });
@@ -870,8 +876,15 @@ function syncAll(manual) {
         chain = chain.then(function () {
           return rpc('fs_register_farmer', {
             p_token: S.token,
-            p_farmer: { id: reg.id, site_id: reg.site_id, name: reg.name, village: reg.village,
-                        gender: reg.gender, age: reg.age, phone: reg.phone }
+            // survey fields travel only when a manager actually edited them;
+            // the server ignores the keys it is not sent, so an FS edit can
+            // never blank a pre-loaded farmer's crops or field size
+            p_farmer: ['production', 'field_size', 'crops', 'system']
+              .reduce(function (o, k) {
+                if (reg[k] !== undefined) o[k] = reg[k];
+                return o;
+              }, { id: reg.id, site_id: reg.site_id, name: reg.name, village: reg.village,
+                   gender: reg.gender, age: reg.age, phone: reg.phone })
           }).then(function () {
             reg.state = 'synced';
             reg.error = null;
@@ -1495,7 +1508,16 @@ function farmerModal(fid) {
     if (box && !handleAuthError(err)) box.innerHTML = '<p class="small" style="color:var(--danger)">' + esc(err.message) + '</p>';
   });
 }
-function farmerFormFields(prefix, f) {
+function isManager() { return S.me && S.me.role === 'manager'; }
+/* The 344 pre-loaded farmers are the survey baseline, so only a manager may
+   change one. A Field Supervisor still fixes farmers they registered
+   themselves at their own station. */
+function canEditFarmer(f) {
+  if (isViewer()) return false;
+  if (f && f.source === 'profiled') return isManager();
+  return true;
+}
+function farmerFormFields(prefix, f, withSurvey) {
   f = f || {};
   return '<div class="field"><label>Farmer full name</label><input id="' + prefix + 'Name" type="text" value="' + esc(f.name || '') + '"></div>' +
     '<div class="row"><div class="field" style="flex:1"><label>Village</label><input id="' + prefix + 'Village" type="text" value="' + esc(f.village || '') + '"></div>' +
@@ -1503,7 +1525,18 @@ function farmerFormFields(prefix, f) {
     '<div class="row"><div class="field" style="flex:1"><label>Gender</label><select id="' + prefix + 'Gender">' +
     '<option value="">—</option><option value="F"' + (f.gender === 'F' ? ' selected' : '') + '>Female</option>' +
     '<option value="M"' + (f.gender === 'M' ? ' selected' : '') + '>Male</option></select></div>' +
-    '<div class="field" style="flex:1"><label>Phone</label><input id="' + prefix + 'Phone" type="tel" value="' + esc(f.phone || '') + '"></div></div>';
+    '<div class="field" style="flex:1"><label>Phone</label><input id="' + prefix + 'Phone" type="tel" value="' + esc(f.phone || '') + '"></div></div>' +
+    // survey baseline — managers only, and only on a pre-loaded farmer
+    (withSurvey
+      ? '<div class="field"><label>Production</label><select id="' + prefix + 'Production">' +
+        ['', 'H', 'A', 'H+A'].map(function (p) {
+          return '<option value="' + p + '"' + (f.production === p ? ' selected' : '') + '>' +
+            (p === '' ? '—' : esc(prodLabel(p))) + '</option>';
+        }).join('') + '</select></div>' +
+        '<div class="field"><label>Field size</label><input id="' + prefix + 'FieldSize" type="text" value="' + esc(f.field_size || '') + '"></div>' +
+        '<div class="field"><label>Crops</label><input id="' + prefix + 'Crops" type="text" value="' + esc(f.crops || '') + '"></div>' +
+        '<div class="field"><label>System</label><input id="' + prefix + 'System" type="text" value="' + esc(f.system || '') + '"></div>'
+      : '');
 }
 function viewFarmers() {
   // staff browse every site's farmers; FS see their capture scope
@@ -1540,16 +1573,19 @@ function viewFarmers() {
           (f.source === 'fs_registered' ? ' <span class="chip blue">new</span>' : '') +
           (f._state ? ' <span class="chip state-' + f._state + '">' + f._state + '</span>' : '') +
           '</span><span class="site-meta">' + esc(meta || '—') + '</span></span>' +
-          (isViewer() ? '' :
-            '<span class="row" style="gap:6px">' +
-            '<button class="btn btn-outline btn-sm" data-editfarmer="' + f.id + '">Edit</button>' +
-            (S.me && S.me.role === 'supervisor'
-              ? '<a class="btn btn-outline btn-sm" href="#/visit?site=' + st.id + '&farmer=' + f.id + '">Visit</a>' : '') +
-            '</span>') +
+          // an FS keeps Visit on every farmer; only the Edit is restricted
+          ((canEditFarmer(f) || (S.me && S.me.role === 'supervisor'))
+            ? '<span class="row" style="gap:6px">' +
+              (canEditFarmer(f)
+                ? '<button class="btn btn-outline btn-sm" data-editfarmer="' + f.id + '">Edit</button>' : '') +
+              (S.me && S.me.role === 'supervisor'
+                ? '<a class="btn btn-outline btn-sm" href="#/visit?site=' + st.id + '&farmer=' + f.id + '">Visit</a>' : '') +
+              '</span>'
+            : '') +
           '</div>';
         if (editingFarmerId === f.id) {
           row += '<div style="border:1.5px dashed var(--line);border-radius:12px;padding:12px;margin:4px 0 10px">' +
-            farmerFormFields('ef', f) +
+            farmerFormFields('ef', f, isManager() && f.source === 'profiled') +
             '<div class="row"><button class="btn btn-primary btn-sm" style="flex:1" data-savefarmer="' + f.id + '" data-site="' + f.site_id + '">Save changes</button>' +
             '<button class="btn btn-outline btn-sm" data-canceledit="1">Cancel</button></div></div>';
         }
@@ -1590,11 +1626,18 @@ function bindFarmers() {
       editingFarmerId = editingFarmerId === editId ? null : editId;
       var v = $('#view'); v.innerHTML = viewFarmers(); bindFarmers();
     } else if (saveId) {
-      registerFarmer({
+      var data = {
         id: saveId, site_id: Number(e.target.getAttribute('data-site')),
         name: $('#efName').value, village: $('#efVillage').value,
         gender: $('#efGender').value, age: $('#efAge').value, phone: $('#efPhone').value
-      }, function () {
+      };
+      if ($('#efCrops')) {                    // manager editing a pre-loaded farmer
+        data.production = $('#efProduction').value;
+        data.field_size = $('#efFieldSize').value;
+        data.crops = $('#efCrops').value;
+        data.system = $('#efSystem').value;
+      }
+      registerFarmer(data, function () {
         editingFarmerId = null;
         var v = $('#view'); v.innerHTML = viewFarmers(); bindFarmers();
       });
@@ -2005,7 +2048,11 @@ function registerFarmer(data, done) {
   var name = (data.name || '').trim();
   if (!data.site_id) { toast('Choose a site first'); return; }
   if (name.length < 3) { toast('Enter the farmer\'s full name'); return; }
-  if (!canVisit(data.site_id)) { toast('You can only register farmers at your own station'); return; }
+  // the station lock is a Field Supervisor rule; managers work across all sites
+  // (visitableSites() is empty for them, so canVisit alone would refuse them)
+  if (!isManager() && !canVisit(data.site_id)) {
+    toast('You can only register farmers at your own station'); return;
+  }
   var reg = {
     id: data.id || uuid(), site_id: Number(data.site_id), name: name,
     village: (data.village || '').trim() || null,
@@ -2014,6 +2061,9 @@ function registerFarmer(data, done) {
     phone: (data.phone || '').trim() || null,
     state: 'queued', created_at: new Date().toISOString(), updated_at: new Date().toISOString()
   };
+  ['production', 'field_size', 'crops', 'system'].forEach(function (k) {
+    if (data[k] !== undefined) reg[k] = (data[k] || '').trim() || null;
+  });
   idb.put('farmers', reg).then(function () {
     var i = S.regQueue.findIndex(function (r) { return r.id === reg.id; });
     if (i >= 0) S.regQueue[i] = reg; else S.regQueue.push(reg);
