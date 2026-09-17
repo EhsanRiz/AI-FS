@@ -1545,8 +1545,9 @@ function viewFarmers() {
   var html = '<div class="field" style="margin-bottom:10px">' +
     '<input id="farmerSearch" type="search" placeholder="Search farmers…" value="' + esc(farmerSearch) + '"></div>';
 
-  if (S.me && S.me.role === 'supervisor')
-  html += '<div class="card"><h3>Register a new farmer</h3>' +
+  // Field Supervisors register farmers they meet; managers maintain the roll
+  if (!isViewer())
+  html += '<div class="card"><h3>' + (isManager() ? 'Add a farmer' : 'Register a new farmer') + '</h3>' +
     (vSites.length > 1
       ? '<div class="field"><label>Site</label><select id="rfSite"><option value="">Choose…</option>' +
         vSites.map(function (st) { return '<option value="' + st.id + '">' + esc(st.sub_area) + '</option>'; }).join('') + '</select></div>'
@@ -1557,7 +1558,21 @@ function viewFarmers() {
     '<div class="row"><div class="field" style="flex:1"><label>Gender</label><select id="rfGender">' +
     '<option value="">—</option><option value="F">Female</option><option value="M">Male</option></select></div>' +
     '<div class="field" style="flex:1"><label>Phone</label><input id="rfPhone" type="tel"></div></div>' +
-    '<button class="btn btn-primary btn-block" id="btnRegFarmer">Register farmer</button></div>';
+    (isManager()
+      ? '<div class="field"><label>Production</label><select id="rfProduction">' +
+        ['', 'H', 'A', 'H+A'].map(function (p) {
+          return '<option value="' + p + '">' + (p === '' ? '—' : esc(prodLabel(p))) + '</option>';
+        }).join('') + '</select></div>' +
+        '<div class="field"><label>Field size</label><input id="rfFieldSize" type="text"></div>' +
+        '<div class="field"><label>Crops</label><input id="rfCrops" type="text"></div>' +
+        '<div class="field"><label>System</label><input id="rfSystem" type="text"></div>'
+      : '') +
+    '<button class="btn btn-primary btn-block" id="btnRegFarmer">' +
+    (isManager() ? 'Add farmer' : 'Register farmer') + '</button></div>';
+
+  if (isManager())
+    html += '<div class="card"><button class="btn btn-outline btn-block btn-sm" id="btnRemovedFarmers">' +
+      'Show removed farmers</button><div id="removedFarmers"></div></div>';
 
   vSites.forEach(function (st) {
     var list = farmersOf(st.id).filter(function (f) {
@@ -1578,6 +1593,8 @@ function viewFarmers() {
             ? '<span class="row" style="gap:6px">' +
               (canEditFarmer(f)
                 ? '<button class="btn btn-outline btn-sm" data-editfarmer="' + f.id + '">Edit</button>' : '') +
+              (isManager()
+                ? '<button class="btn btn-outline btn-sm" data-removefarmer="' + f.id + '">Remove</button>' : '') +
               (S.me && S.me.role === 'supervisor'
                 ? '<a class="btn btn-outline btn-sm" href="#/visit?site=' + st.id + '&farmer=' + f.id + '">Visit</a>' : '') +
               '</span>'
@@ -1606,20 +1623,32 @@ function bindFarmers() {
     inp.focus(); inp.setSelectionRange(pos, pos);
   });
   if ($('#btnRegFarmer')) $('#btnRegFarmer').addEventListener('click', function () {
-    var vSites = visitableSites();
+    // a manager works across every site, so there is always a picker for them
+    var vSites = isManager() ? sites() : visitableSites();
     var siteId = vSites.length === 1 ? vSites[0].id : Number(($('#rfSite') || {}).value || 0);
-    registerFarmer({
+    var data = {
       site_id: siteId || null,
       name: $('#rfName').value, village: $('#rfVillage').value,
       gender: $('#rfGender').value, age: $('#rfAge').value, phone: $('#rfPhone').value
-    }, function () {
+    };
+    if ($('#rfCrops')) {
+      data.production = $('#rfProduction').value;
+      data.field_size = $('#rfFieldSize').value;
+      data.crops = $('#rfCrops').value;
+      data.system = $('#rfSystem').value;
+    }
+    registerFarmer(data, function () {
       var v = $('#view'); v.innerHTML = viewFarmers(); bindFarmers();
     });
   });
+  if ($('#btnRemovedFarmers')) $('#btnRemovedFarmers').addEventListener('click', showRemovedFarmers);
   // row actions via onclick property (view element persists across list re-renders)
   $('#view').onclick = function (e) {
     var detEl = e.target.closest && e.target.closest('[data-farmerdetail]');
     if (detEl) { farmerModal(detEl.getAttribute('data-farmerdetail')); return; }
+    var rmId = e.target.getAttribute('data-removefarmer');
+    var restoreId = e.target.getAttribute('data-restorefarmer');
+    if (rmId || restoreId) { setFarmerActive(rmId || restoreId, !!restoreId); return; }
     var editId = e.target.getAttribute('data-editfarmer');
     var saveId = e.target.getAttribute('data-savefarmer');
     if (editId) {
@@ -2044,6 +2073,52 @@ function bindVisit() {
   $('#btnDraft').addEventListener('click', function () { saveVisit(false); });
   updateReqs();
 }
+/* "Remove" takes the farmer out of every list and picker, but the row itself
+   stays: visits already recorded against them point at it, and deleting it
+   would orphan that history. Managers can put a farmer back from
+   "Show removed farmers". Both need a connection — unlike a visit, this is not
+   something to queue up offline and discover later. */
+function setFarmerActive(id, active) {
+  if (!navigator.onLine) { toast('Connect to change the farmer list'); return; }
+  var f = farmers().find(function (x) { return x.id === id; }) || {};
+  if (!active && !confirm('Remove ' + (f.name || 'this farmer') + ' from the farmer list?\n\n' +
+      'Visits already recorded with them are kept, and you can put them back ' +
+      'from "Show removed farmers".')) return;
+
+  rpc('fs_set_farmer_active', { p_token: S.token, p_farmer_id: id, p_active: active })
+    .then(function (res) {
+      var kept = res && Number(res.visits_kept) ? ' · ' + res.visits_kept + ' visit(s) kept' : '';
+      toast((res && res.name ? res.name : 'Farmer') + (active ? ' restored' : ' removed') + kept);
+      return refreshBoot();                       // the farmer list comes from the server
+    })
+    .then(function () {
+      var v = $('#view');
+      if (v && (location.hash || '').indexOf('/farmers') !== -1) {
+        v.innerHTML = viewFarmers(); bindFarmers();
+      }
+    })
+    .catch(function (err) { if (!handleAuthError(err)) toast(err.message); });
+}
+
+function showRemovedFarmers() {
+  var box = $('#removedFarmers');
+  if (!box) return;
+  if (!navigator.onLine) { box.innerHTML = '<p class="muted small mt8">Connect to see removed farmers.</p>'; return; }
+  box.innerHTML = '<p class="muted small mt8">Loading…</p>';
+  rpc('fs_inactive_farmers', { p_token: S.token }).then(function (list) {
+    if (!list || !list.length) { box.innerHTML = '<p class="muted small mt8">Nothing has been removed.</p>'; return; }
+    box.innerHTML = '<p class="muted small mt8">' + list.length + ' removed — tap Restore to put one back.</p>' +
+      list.map(function (f) {
+        return '<div class="site-item"><span class="site-main"><span class="site-name">' + esc(f.name) + '</span>' +
+          '<span class="site-meta">' + esc([f.site, f.village].filter(Boolean).join(' · ')) +
+          (Number(f.visits) ? ' · ' + f.visits + ' visit(s) kept' : '') + '</span></span>' +
+          '<button class="btn btn-outline btn-sm" data-restorefarmer="' + f.id + '">Restore</button></div>';
+      }).join('');
+  }).catch(function (err) {
+    if (!handleAuthError(err)) box.innerHTML = '<p class="small" style="color:var(--danger)">' + esc(err.message) + '</p>';
+  });
+}
+
 function registerFarmer(data, done) {
   var name = (data.name || '').trim();
   if (!data.site_id) { toast('Choose a site first'); return; }

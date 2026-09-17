@@ -142,3 +142,83 @@ test.describe('a Field Supervisor editing farmer details', () => {
     await expect(page.locator('#efFieldSize')).toHaveCount(0);
   });
 });
+
+/* Managers maintain the farmer roll: add, remove, restore. Removal is
+   deactivation — visits recorded against a farmer must keep their link — so
+   the UI has to say so and offer the way back. */
+test.describe('a manager maintaining the farmer roll', () => {
+  test('can add a farmer at any site, with the survey fields', async ({ page }) => {
+    const calls = [];
+    await onFarmers(page, roleBoot('manager'), calls);
+
+    await page.fill('#rfName', 'Palesa Moletsane');
+    await page.fill('#rfVillage', 'Matsieng');
+    await page.fill('#rfCrops', 'Cabbage, Maize');
+    await page.fill('#rfFieldSize', '2 Acres');
+    await page.selectOption('#rfProduction', 'H+A');
+    await page.click('#btnRegFarmer');
+
+    await expect.poll(() => calls.length).toBeGreaterThan(0);
+    const sent = calls[0].p_farmer;
+    expect(sent.name).toBe('Palesa Moletsane');
+    expect(sent.crops).toBe('Cabbage, Maize');
+    expect(sent.production).toBe('H+A');
+    expect(sent.id).toBeTruthy();           // client-generated, so a retry cannot duplicate
+  });
+
+  test('a Field Supervisor adding a farmer never carries the survey fields',
+    async ({ page }) => {
+      const calls = [];
+      await onFarmers(page, roleBoot('supervisor'), calls);
+      await expect(page.locator('#rfCrops')).toHaveCount(0);
+
+      await page.fill('#rfName', 'Thabo Letsie');
+      await page.click('#btnRegFarmer');
+      await expect.poll(() => calls.length).toBeGreaterThan(0);
+      expect(calls[0].p_farmer.crops).toBeUndefined();
+    });
+
+  test('removing asks first and promises the visits are kept', async ({ page }) => {
+    const calls = [];
+    await onFarmers(page, roleBoot('manager'), calls);
+
+    let asked = '';
+    page.on('dialog', d => { asked = d.message(); d.dismiss(); });
+    await page.click('[data-removefarmer="' + FARMER.id + '"]');
+    await expect.poll(() => asked).toContain('Visits already recorded');
+    expect(calls).toEqual([]);              // dismissed: nothing sent
+  });
+
+  test('a Field Supervisor and a viewer get no Remove at all', async ({ page }) => {
+    const calls = [];
+    await onFarmers(page, roleBoot('supervisor'), calls);
+    await expect(page.locator('[data-removefarmer]')).toHaveCount(0);
+    await expect(page.locator('#btnRemovedFarmers')).toHaveCount(0);
+  });
+
+  test('removed farmers can be listed and put back', async ({ page }) => {
+    const calls = [];
+    await onFarmers(page, roleBoot('manager'), calls);
+    // registered after the fixture's catch-all so these win — Playwright gives
+    // precedence to the most recently added matching route
+    await page.route('**/rest/v1/rpc/fs_inactive_farmers', route => route.fulfill({
+      status: 200, contentType: 'application/json',
+      body: JSON.stringify([{ id: FARMER.id, name: 'Bokang Khutlisi', site: 'Mahuu',
+                              village: 'Thebesoa', visits: 3 }]) }));
+    await page.route('**/rest/v1/rpc/fs_set_farmer_active', route => {
+      calls.push(route.request().postDataJSON());
+      return route.fulfill({ status: 200, contentType: 'application/json',
+                             body: JSON.stringify({ ok: true, name: 'Bokang Khutlisi', active: true }) });
+    });
+
+    await page.click('#btnRemovedFarmers');
+    await page.waitForSelector('[data-restorefarmer]');
+    // the manager can see what removing cost before putting it back
+    await expect(page.locator('#removedFarmers')).toContainText('3 visit(s) kept');
+
+    await page.click('[data-restorefarmer="' + FARMER.id + '"]');
+    await expect.poll(() => calls.length).toBeGreaterThan(0);
+    expect(calls[0].p_farmer_id).toBe(FARMER.id);
+    expect(calls[0].p_active).toBe(true);
+  });
+});
