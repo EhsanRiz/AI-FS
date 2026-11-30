@@ -1,5 +1,5 @@
 -- =============================================================================
--- FS Field Monitoring — schema v11: deactivated-account login alerts
+-- FS Field Monitoring — schema v14: deactivated-account login alerts
 -- 4D Climate Solutions — AI-Powered Extension for Agricultural Resilience
 --
 -- WHAT THIS ADDS
@@ -28,13 +28,13 @@
 --   2. Store it in Vault:  select vault.create_secret('<API KEY>', 'fs_alert_resend_key');
 -- Until the key exists, attempts are still logged — only the email is skipped.
 --
--- RUN ORDER: after schema_v10_manager_edit.sql. Safe to run more than once.
+-- RUN ORDER: after schema_v13_manager_farmer_admin.sql. Safe to run more than once.
 -- =============================================================================
 
 begin;
 
 -- ---------------------------------------------------------------------------
--- v11a: the alert log
+-- v14a: the alert log
 -- ---------------------------------------------------------------------------
 
 create table if not exists fs_login_alerts (
@@ -62,7 +62,7 @@ exception when others then
 end $$;
 
 -- ---------------------------------------------------------------------------
--- v11b: email dispatch. Returns true only when an email was actually queued.
+-- v14b: email dispatch. Returns true only when an email was actually queued.
 -- Every failure mode (no pg_net, no Vault key, API hiccup) degrades to false.
 -- ---------------------------------------------------------------------------
 
@@ -119,7 +119,7 @@ revoke execute on function fs_notify_deactivated_login(fs_supervisors, text, boo
   from public, anon, authenticated;
 
 -- ---------------------------------------------------------------------------
--- v11c: fs_login — the deactivated branch logs + notifies + returns the error
+-- v14c: fs_login — the deactivated branch logs + notifies + returns the error
 -- as data (committed). Everything else is unchanged from v8.
 -- ---------------------------------------------------------------------------
 

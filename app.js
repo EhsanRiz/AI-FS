@@ -76,8 +76,14 @@ function farmers() {
   S.regQueue.forEach(function (r) {
     var base = map[r.id];
     if (!base) order.push(r.id);
+    // a pending edit overlays the cached copy; anything it does not carry is
+    // kept from the server record, so field size and crops do not disappear
     map[r.id] = { id: r.id, site_id: r.site_id, name: r.name, village: r.village, gender: r.gender,
-                  age: r.age, phone: r.phone, production: base ? base.production : null,
+                  age: r.age, phone: r.phone,
+                  production: r.production !== undefined ? r.production : (base ? base.production : null),
+                  field_size: r.field_size !== undefined ? r.field_size : (base ? base.field_size : null),
+                  crops: r.crops !== undefined ? r.crops : (base ? base.crops : null),
+                  system: r.system !== undefined ? r.system : (base ? base.system : null),
                   source: base ? base.source : 'fs_registered',
                   _state: r.state !== 'synced' ? r.state : null };
   });
@@ -164,21 +170,106 @@ function visitDetailRows(v) {
             ? ' · <span class="flag">' + fmtDist(v.distance_from_site_m) + ' from site ⚠</span>'
             : ' · <b style="color:var(--ok)">' + fmtDist(v.distance_from_site_m) + ' from site</b>')
         : '');
+  // [label, value, editable field] — a field key adds a pencil for managers.
+  // When/Supervisor/Site/GPS carry no key: they are the evidence the visit
+  // happened, and the server refuses to change them however it is asked.
   var rows = [
-    ['When', fmtWhen(v.submitted_at || v.synced_at || v.updated_at)],
-    ['Supervisor', v.supervisor ? esc(v.supervisor) : null],
-    ['Site', esc(v.site || '') + (v.farm ? ' · ' + esc(v.farm) : '')],
-    ['Farmer', v.farmer ? esc(v.farmer) : '<span class="muted">general visit</span>'],
-    ['GPS', gps],
+    ['When', fmtWhen(v.submitted_at || v.synced_at || v.updated_at), null],
+    ['Supervisor', v.supervisor ? esc(v.supervisor) : null, null],
+    ['Site', esc(v.site || '') + (v.farm ? ' · ' + esc(v.farm) : ''), null],
+    ['Farmer', v.farmer ? esc(v.farmer) : '<span class="muted">general visit</span>', 'farmer_id'],
+    ['GPS', gps, null],
     ['Advisory', v.ai_administered === true ? '<b style="color:var(--ok)">AI advisory</b>'
-                  : (v.ai_administered === false ? 'Conventional (no AI)' : '<span class="muted">not recorded</span>')],
-    ['Issue', v.issue ? '<span style="color:var(--danger)">' + esc(v.issue) + '</span>' : null],
-    ['Sample', v.sample_collected ? esc(v.sample_id || '✓ collected') : null],
-    ['Notes', v.notes ? esc(v.notes) : null]
+                  : (v.ai_administered === false ? 'Conventional (no AI)' : '<span class="muted">not recorded</span>'),
+     'ai_administered'],
+    ['Issue', v.issue ? '<span style="color:var(--danger)">' + esc(v.issue) + '</span>'
+                      : '<span class="muted">none</span>', 'issue'],
+    ['Sample', v.sample_collected ? esc(v.sample_id || '✓ collected')
+                                  : '<span class="muted">not collected</span>', 'sample'],
+    ['Notes', v.notes ? esc(v.notes) : '<span class="muted">none</span>', 'notes']
   ].filter(function (r) { return r[1] != null; });
-  return '<table class="dash-table"><tbody>' + rows.map(function (r) {
-    return '<tr><td style="color:var(--grey);white-space:nowrap">' + r[0] + '</td><td>' + r[1] + '</td></tr>';
+
+  var canEdit = S.me && S.me.role === 'manager' && v.id;
+  return '<table class="dash-table detail-table"><tbody>' + rows.map(function (r) {
+    var pencil = (canEdit && r[2])
+      ? '<button class="row-edit" data-editfield="' + r[2] + '" title="Change ' + r[0].toLowerCase() +
+        '" aria-label="Change ' + r[0].toLowerCase() + '">✎</button>' : '';
+    return '<tr data-fieldrow="' + (r[2] || '') + '">' +
+      '<td style="color:var(--grey);white-space:nowrap">' + r[0] + '</td>' +
+      '<td><span class="row-val">' + r[1] + '</span>' + pencil + '</td></tr>';
   }).join('') + '</tbody></table>';
+}
+
+/* One row, one change. Mantsatsi asked to correct a single detail without
+   being shown the whole visit as a form — so the pencil swaps just that row's
+   value for the right control, and saves only that key. fs_update_visit takes
+   a patch, so nothing else on the visit is touched or overwritten. */
+function editVisitField(id, field) {
+  var d = S._visitDetail || {};
+  var v = d.visit || {};
+  if (v.id !== id) { toast('Open the visit first'); return; }
+  var tr = document.querySelector('[data-fieldrow="' + field + '"]');
+  if (!tr) return;
+  var cell = tr.children[1];
+  if (cell.querySelector('.row-editor')) return;      // already open
+  var prev = cell.innerHTML;
+
+  var control;
+  if (field === 'ai_administered') {
+    control = '<select id="rfInput"><option value="true"' + (v.ai_administered === true ? ' selected' : '') +
+      '>AI advisory</option><option value="false"' + (v.ai_administered === false ? ' selected' : '') +
+      '>Conventional (no AI)</option></select>';
+  } else if (field === 'farmer_id') {
+    control = '<select id="rfInput"><option value="">— general visit —</option>' +
+      farmersOf(v.site_id).map(function (f) {
+        return '<option value="' + f.id + '"' + (f.id === v.farmer_id ? ' selected' : '') + '>' +
+          esc(f.name) + (f.village ? ' — ' + esc(f.village) : '') + '</option>';
+      }).join('') + '</select>';
+  } else if (field === 'sample') {
+    control = '<label class="row-check"><input type="checkbox" id="rfSample"' +
+      (v.sample_collected ? ' checked' : '') + '> collected</label>' +
+      '<input id="rfInput" type="text" placeholder="Sample ID" value="' + esc(v.sample_id || '') + '"' +
+      (v.sample_collected ? '' : ' style="display:none"') + '>';
+  } else if (field === 'notes') {
+    control = '<textarea id="rfInput" rows="3">' + esc(v.notes || '') + '</textarea>';
+  } else {
+    control = '<input id="rfInput" type="text" value="' + esc(v.issue || '') + '">';
+  }
+
+  cell.innerHTML = '<div class="row-editor">' + control +
+    '<div class="row-editor-btns"><button class="btn btn-sm btn-primary" id="rfSave">Save</button>' +
+    '<button class="btn btn-sm btn-outline" id="rfCancel">Cancel</button></div></div>';
+
+  var sampleBox = $('#rfSample');
+  if (sampleBox) sampleBox.onchange = function () {
+    $('#rfInput').style.display = this.checked ? '' : 'none';
+  };
+  $('#rfCancel').onclick = function () { cell.innerHTML = prev; };
+  var input = $('#rfInput');
+  if (input && input.focus) input.focus();
+
+  $('#rfSave').onclick = function () {
+    var patch = {};
+    if (field === 'ai_administered') patch.ai_administered = input.value === 'true';
+    else if (field === 'farmer_id') patch.farmer_id = input.value || null;
+    else if (field === 'sample') {
+      patch.sample_collected = sampleBox.checked;
+      patch.sample_id = sampleBox.checked ? (input.value.trim() || null) : null;
+    } else patch[field] = input.value.trim() || null;
+
+    var btn = $('#rfSave');
+    btn.disabled = true;
+    rpc('fs_update_visit', { p_token: S.token, p_visit_id: id, p_patch: patch })
+      .then(function (res) {
+        toast(res && res.changed === false ? 'Nothing changed' : 'Saved');
+        visitDetailModal(id);                 // re-fetch: new value + edit history
+        if ($('#dashBody')) bindDash();
+      })
+      .catch(function (err) {
+        btn.disabled = false;
+        if (!handleAuthError(err)) toast(err.message);
+      });
+  };
 }
 function visitReadingsTable(readings) {
   if (!readings || !readings.length) return '<p class="muted small mt8">No soil data on this visit.</p>';
@@ -253,7 +344,11 @@ function visitDetailModal(id) {
       visitReadingsTable(d.readings) +
       visitPhotosHTML(d.photos) +
       (S.me && S.me.role === 'manager'
-        ? '<button class="btn btn-outline btn-block mt12" id="btnEditVisit">✎ Edit / correct this visit</button>' : '');
+        ? '<p class="muted small mt8">Tap ✎ next to a line to change just that detail.</p>' +
+          '<button class="btn btn-outline btn-block" id="btnEditVisit">Edit soil readings &amp; everything else</button>' : '');
+    body.querySelectorAll('[data-editfield]').forEach(function (b) {
+      b.onclick = function () { editVisitField(id, b.dataset.editfield); };
+    });
     var eb = $('#btnEditVisit');
     if (eb) eb.onclick = function () { visitEditModal(id); };
   }).catch(function (err) {
@@ -354,7 +449,13 @@ function visitEditModal(id) {
   };
 }
 function actRowHTML(v) {
-  return '<div class="queue-item act-row" data-visit="' + v.id + '">' +
+  // managers can swipe a row left to reveal Edit / Delete; the actions sit
+  // behind the row so a stray horizontal scroll never triggers them
+  var swipe = S.me && S.me.role === 'manager';
+  return (swipe ? '<div class="swipe-wrap"><div class="swipe-actions">' +
+      '<button class="swipe-btn edit" data-swipeedit="' + v.id + '">✎ Edit</button>' +
+      '<button class="swipe-btn del" data-swipedel="' + v.id + '">🗑 Delete</button></div>' : '') +
+    '<div class="queue-item act-row' + (swipe ? ' swipeable' : '') + '" data-visit="' + v.id + '">' +
     '<div class="row spread"><b>' + esc(v.supervisor) + ' · ' + esc(v.site) + '</b>' +
     '<span class="muted small">' + fmtWhen(v.synced_at) + '</span></div>' +
     '<div class="muted small">' +
@@ -367,7 +468,74 @@ function actRowHTML(v) {
     (Number(v.photos) ? ' · ' + v.photos + '📷' : '') +
     '</div>' +
     (v.issue ? '<div class="small" style="color:var(--danger)">' + esc(v.issue) + '</div>' : '') +
-    '</div>';
+    '</div>' + (swipe ? '</div>' : '');
+}
+
+/* Swipe-left on a visit row (managers). Bound once, on the document, so it
+   keeps working for rows drawn later inside modals. Vertical drags are handed
+   back to the page immediately — the list has to stay scrollable. */
+var swipeOpen = null;
+function closeSwipe() {
+  if (swipeOpen) { swipeOpen.classList.remove('swiped'); swipeOpen = null; }
+}
+function bindSwipeActions() {
+  if (document._swipeBound) return;
+  document._swipeBound = true;
+  var x0 = 0, y0 = 0, row = null, decided = '';
+
+  document.addEventListener('touchstart', function (e) {
+    var el = e.target.closest ? e.target.closest('.act-row.swipeable') : null;
+    if (swipeOpen && swipeOpen !== el) closeSwipe();
+    if (!el) return;
+    row = el; decided = '';
+    x0 = e.touches[0].clientX; y0 = e.touches[0].clientY;
+  }, { passive: true });
+
+  document.addEventListener('touchmove', function (e) {
+    if (!row) return;
+    var dx = e.touches[0].clientX - x0, dy = e.touches[0].clientY - y0;
+    if (!decided) {
+      if (Math.abs(dy) > Math.abs(dx)) { decided = 'scroll'; row = null; return; }
+      if (Math.abs(dx) > 8) decided = 'swipe';
+    }
+    if (decided === 'swipe') row.classList.toggle('swiped', dx < -40);
+  }, { passive: true });
+
+  document.addEventListener('touchend', function () {
+    if (row && row.classList.contains('swiped')) swipeOpen = row;
+    row = null;
+  }, { passive: true });
+
+  document.addEventListener('click', function (e) {
+    var ed = e.target.closest && e.target.closest('[data-swipeedit]');
+    var dl = e.target.closest && e.target.closest('[data-swipedel]');
+    if (ed) {
+      e.stopPropagation(); closeSwipe();
+      visitDetailModal(ed.dataset.swipeedit);
+      return;
+    }
+    if (dl) {
+      e.stopPropagation(); closeSwipe();
+      deleteVisit(dl.dataset.swipedel);
+      return;
+    }
+    if (swipeOpen && !e.target.closest('.swipe-wrap')) closeSwipe();
+  });
+}
+
+/* Removal is reversible: the server archives the visit with its photos and
+   readings, so a mis-swipe costs nothing. Say so, and offer the undo. */
+function deleteVisit(id) {
+  if (!confirm('Remove this visit from the records?\n\nIt is archived, not destroyed — ' +
+               'tell Claude if you need it back.')) return;
+  rpc('fs_delete_visit', { p_token: S.token, p_visit_id: id, p_reason: null })
+    .then(function () {
+      toast('Visit removed');
+      closeModal();
+      S._act = null;
+      if ($('#dashBody')) bindDash();
+    })
+    .catch(function (err) { if (!handleAuthError(err)) toast(err.message); });
 }
 function statLine(rows) {
   return '<table class="dash-table"><tbody>' + rows.filter(function (r) { return r[1] != null; })
@@ -644,6 +812,52 @@ function stampQueuedFarmerNames() {
   })).catch(function () {});
 }
 
+/* The database this app used until 24 Aug 2026 was lost. A visit that had
+   already reached it is marked 'synced' here, and sync only ever sends 'queued'
+   and 'failed' records — so those visits sit on the phone forever while
+   existing nowhere else. Re-queue them once, so the fieldwork that was done
+   before the rebuild comes back.
+
+   fs_submit_visit and fs_register_farmer both upsert on the client-generated
+   id, so re-sending something that DID survive cannot duplicate it.
+
+   This needs no "already done" flag, and deliberately does not use one: a flag
+   set on an open where the queue happened to be empty — or had failed to load —
+   would skip the recovery for good. It is self-terminating instead. Re-queuing
+   clears the 'synced' state, and a successful re-send stamps a post-rebuild
+   synced_at, so nothing matches twice. */
+var REBUILD_AT = '2026-08-24T21:04:00.000Z';   // when the new database went up
+
+function requeuePreRebuildSyncs() {
+  // synced before the rebuild — records with no timestamp predate it too
+  function stale(r) {
+    return r.state === 'synced' && (!r.synced_at || r.synced_at < REBUILD_AT);
+  }
+  // only what the server will accept, so nothing lands as a permanent failure
+  function sendable(r) {
+    return r.gps && r.gps.lat != null &&
+           (r.ai_administered === true || r.ai_administered === false) &&
+           (r.photos || []).length > 0;
+  }
+  var visits = S.queue.filter(function (r) { return stale(r) && sendable(r); });
+  var regs = S.regQueue.filter(stale);
+  if (!visits.length && !regs.length) return Promise.resolve();
+
+  return Promise.all(
+    regs.map(function (r) { r.state = 'queued'; return idb.put('farmers', r); })
+      .concat(visits.map(function (r) {
+        r.state = 'queued'; r.error = null;
+        return idb.put('visits', r);
+      }))
+  ).then(function () {
+    if (visits.length) {
+      toast('Re-sending ' + visits.length + ' earlier visit' +
+            (visits.length === 1 ? '' : 's') + ' — please stay online');
+    }
+    return loadQueue();
+  }).catch(function () {});
+}
+
 /* ------------------------------------------------------------------ sync -- */
 function syncAll(manual) {
   if (S.syncing || !S.token) return Promise.resolve();
@@ -662,8 +876,15 @@ function syncAll(manual) {
         chain = chain.then(function () {
           return rpc('fs_register_farmer', {
             p_token: S.token,
-            p_farmer: { id: reg.id, site_id: reg.site_id, name: reg.name, village: reg.village,
-                        gender: reg.gender, age: reg.age, phone: reg.phone }
+            // survey fields travel only when a manager actually edited them;
+            // the server ignores the keys it is not sent, so an FS edit can
+            // never blank a pre-loaded farmer's crops or field size
+            p_farmer: ['production', 'field_size', 'crops', 'system']
+              .reduce(function (o, k) {
+                if (reg[k] !== undefined) o[k] = reg[k];
+                return o;
+              }, { id: reg.id, site_id: reg.site_id, name: reg.name, village: reg.village,
+                   gender: reg.gender, age: reg.age, phone: reg.phone })
           }).then(function () {
             reg.state = 'synced';
             reg.error = null;
@@ -1290,7 +1511,16 @@ function farmerModal(fid) {
     if (box && !handleAuthError(err)) box.innerHTML = '<p class="small" style="color:var(--danger)">' + esc(err.message) + '</p>';
   });
 }
-function farmerFormFields(prefix, f) {
+function isManager() { return S.me && S.me.role === 'manager'; }
+/* The 344 pre-loaded farmers are the survey baseline, so only a manager may
+   change one. A Field Supervisor still fixes farmers they registered
+   themselves at their own station. */
+function canEditFarmer(f) {
+  if (isViewer()) return false;
+  if (f && f.source === 'profiled') return isManager();
+  return true;
+}
+function farmerFormFields(prefix, f, withSurvey) {
   f = f || {};
   return '<div class="field"><label>Farmer full name</label><input id="' + prefix + 'Name" type="text" value="' + esc(f.name || '') + '"></div>' +
     '<div class="row"><div class="field" style="flex:1"><label>Village</label><input id="' + prefix + 'Village" type="text" value="' + esc(f.village || '') + '"></div>' +
@@ -1298,7 +1528,18 @@ function farmerFormFields(prefix, f) {
     '<div class="row"><div class="field" style="flex:1"><label>Gender</label><select id="' + prefix + 'Gender">' +
     '<option value="">—</option><option value="F"' + (f.gender === 'F' ? ' selected' : '') + '>Female</option>' +
     '<option value="M"' + (f.gender === 'M' ? ' selected' : '') + '>Male</option></select></div>' +
-    '<div class="field" style="flex:1"><label>Phone</label><input id="' + prefix + 'Phone" type="tel" value="' + esc(f.phone || '') + '"></div></div>';
+    '<div class="field" style="flex:1"><label>Phone</label><input id="' + prefix + 'Phone" type="tel" value="' + esc(f.phone || '') + '"></div></div>' +
+    // survey baseline — managers only, and only on a pre-loaded farmer
+    (withSurvey
+      ? '<div class="field"><label>Production</label><select id="' + prefix + 'Production">' +
+        ['', 'H', 'A', 'H+A'].map(function (p) {
+          return '<option value="' + p + '"' + (f.production === p ? ' selected' : '') + '>' +
+            (p === '' ? '—' : esc(prodLabel(p))) + '</option>';
+        }).join('') + '</select></div>' +
+        '<div class="field"><label>Field size</label><input id="' + prefix + 'FieldSize" type="text" value="' + esc(f.field_size || '') + '"></div>' +
+        '<div class="field"><label>Crops</label><input id="' + prefix + 'Crops" type="text" value="' + esc(f.crops || '') + '"></div>' +
+        '<div class="field"><label>System</label><input id="' + prefix + 'System" type="text" value="' + esc(f.system || '') + '"></div>'
+      : '');
 }
 function viewFarmers() {
   // staff browse every site's farmers; FS see their capture scope
@@ -1307,8 +1548,9 @@ function viewFarmers() {
   var html = '<div class="field" style="margin-bottom:10px">' +
     '<input id="farmerSearch" type="search" placeholder="Search farmers…" value="' + esc(farmerSearch) + '"></div>';
 
-  if (S.me && S.me.role === 'supervisor')
-  html += '<div class="card"><h3>Register a new farmer</h3>' +
+  // Field Supervisors register farmers they meet; managers maintain the roll
+  if (!isViewer())
+  html += '<div class="card"><h3>' + (isManager() ? 'Add a farmer' : 'Register a new farmer') + '</h3>' +
     (vSites.length > 1
       ? '<div class="field"><label>Site</label><select id="rfSite"><option value="">Choose…</option>' +
         vSites.map(function (st) { return '<option value="' + st.id + '">' + esc(st.sub_area) + '</option>'; }).join('') + '</select></div>'
@@ -1319,7 +1561,21 @@ function viewFarmers() {
     '<div class="row"><div class="field" style="flex:1"><label>Gender</label><select id="rfGender">' +
     '<option value="">—</option><option value="F">Female</option><option value="M">Male</option></select></div>' +
     '<div class="field" style="flex:1"><label>Phone</label><input id="rfPhone" type="tel"></div></div>' +
-    '<button class="btn btn-primary btn-block" id="btnRegFarmer">Register farmer</button></div>';
+    (isManager()
+      ? '<div class="field"><label>Production</label><select id="rfProduction">' +
+        ['', 'H', 'A', 'H+A'].map(function (p) {
+          return '<option value="' + p + '">' + (p === '' ? '—' : esc(prodLabel(p))) + '</option>';
+        }).join('') + '</select></div>' +
+        '<div class="field"><label>Field size</label><input id="rfFieldSize" type="text"></div>' +
+        '<div class="field"><label>Crops</label><input id="rfCrops" type="text"></div>' +
+        '<div class="field"><label>System</label><input id="rfSystem" type="text"></div>'
+      : '') +
+    '<button class="btn btn-primary btn-block" id="btnRegFarmer">' +
+    (isManager() ? 'Add farmer' : 'Register farmer') + '</button></div>';
+
+  if (isManager())
+    html += '<div class="card"><button class="btn btn-outline btn-block btn-sm" id="btnRemovedFarmers">' +
+      'Show removed farmers</button><div id="removedFarmers"></div></div>';
 
   vSites.forEach(function (st) {
     var list = farmersOf(st.id).filter(function (f) {
@@ -1335,16 +1591,21 @@ function viewFarmers() {
           (f.source === 'fs_registered' ? ' <span class="chip blue">new</span>' : '') +
           (f._state ? ' <span class="chip state-' + f._state + '">' + f._state + '</span>' : '') +
           '</span><span class="site-meta">' + esc(meta || '—') + '</span></span>' +
-          (isViewer() ? '' :
-            '<span class="row" style="gap:6px">' +
-            '<button class="btn btn-outline btn-sm" data-editfarmer="' + f.id + '">Edit</button>' +
-            (S.me && S.me.role === 'supervisor'
-              ? '<a class="btn btn-outline btn-sm" href="#/visit?site=' + st.id + '&farmer=' + f.id + '">Visit</a>' : '') +
-            '</span>') +
+          // an FS keeps Visit on every farmer; only the Edit is restricted
+          ((canEditFarmer(f) || (S.me && S.me.role === 'supervisor'))
+            ? '<span class="row" style="gap:6px">' +
+              (canEditFarmer(f)
+                ? '<button class="btn btn-outline btn-sm" data-editfarmer="' + f.id + '">Edit</button>' : '') +
+              (isManager()
+                ? '<button class="btn btn-outline btn-sm" data-removefarmer="' + f.id + '">Remove</button>' : '') +
+              (S.me && S.me.role === 'supervisor'
+                ? '<a class="btn btn-outline btn-sm" href="#/visit?site=' + st.id + '&farmer=' + f.id + '">Visit</a>' : '') +
+              '</span>'
+            : '') +
           '</div>';
         if (editingFarmerId === f.id) {
           row += '<div style="border:1.5px dashed var(--line);border-radius:12px;padding:12px;margin:4px 0 10px">' +
-            farmerFormFields('ef', f) +
+            farmerFormFields('ef', f, isManager() && f.source === 'profiled') +
             '<div class="row"><button class="btn btn-primary btn-sm" style="flex:1" data-savefarmer="' + f.id + '" data-site="' + f.site_id + '">Save changes</button>' +
             '<button class="btn btn-outline btn-sm" data-canceledit="1">Cancel</button></div></div>';
         }
@@ -1365,31 +1626,50 @@ function bindFarmers() {
     inp.focus(); inp.setSelectionRange(pos, pos);
   });
   if ($('#btnRegFarmer')) $('#btnRegFarmer').addEventListener('click', function () {
-    var vSites = visitableSites();
+    // a manager works across every site, so there is always a picker for them
+    var vSites = isManager() ? sites() : visitableSites();
     var siteId = vSites.length === 1 ? vSites[0].id : Number(($('#rfSite') || {}).value || 0);
-    registerFarmer({
+    var data = {
       site_id: siteId || null,
       name: $('#rfName').value, village: $('#rfVillage').value,
       gender: $('#rfGender').value, age: $('#rfAge').value, phone: $('#rfPhone').value
-    }, function () {
+    };
+    if ($('#rfCrops')) {
+      data.production = $('#rfProduction').value;
+      data.field_size = $('#rfFieldSize').value;
+      data.crops = $('#rfCrops').value;
+      data.system = $('#rfSystem').value;
+    }
+    registerFarmer(data, function () {
       var v = $('#view'); v.innerHTML = viewFarmers(); bindFarmers();
     });
   });
+  if ($('#btnRemovedFarmers')) $('#btnRemovedFarmers').addEventListener('click', showRemovedFarmers);
   // row actions via onclick property (view element persists across list re-renders)
   $('#view').onclick = function (e) {
     var detEl = e.target.closest && e.target.closest('[data-farmerdetail]');
     if (detEl) { farmerModal(detEl.getAttribute('data-farmerdetail')); return; }
+    var rmId = e.target.getAttribute('data-removefarmer');
+    var restoreId = e.target.getAttribute('data-restorefarmer');
+    if (rmId || restoreId) { setFarmerActive(rmId || restoreId, !!restoreId); return; }
     var editId = e.target.getAttribute('data-editfarmer');
     var saveId = e.target.getAttribute('data-savefarmer');
     if (editId) {
       editingFarmerId = editingFarmerId === editId ? null : editId;
       var v = $('#view'); v.innerHTML = viewFarmers(); bindFarmers();
     } else if (saveId) {
-      registerFarmer({
+      var data = {
         id: saveId, site_id: Number(e.target.getAttribute('data-site')),
         name: $('#efName').value, village: $('#efVillage').value,
         gender: $('#efGender').value, age: $('#efAge').value, phone: $('#efPhone').value
-      }, function () {
+      };
+      if ($('#efCrops')) {                    // manager editing a pre-loaded farmer
+        data.production = $('#efProduction').value;
+        data.field_size = $('#efFieldSize').value;
+        data.crops = $('#efCrops').value;
+        data.system = $('#efSystem').value;
+      }
+      registerFarmer(data, function () {
         editingFarmerId = null;
         var v = $('#view'); v.innerHTML = viewFarmers(); bindFarmers();
       });
@@ -1796,11 +2076,61 @@ function bindVisit() {
   $('#btnDraft').addEventListener('click', function () { saveVisit(false); });
   updateReqs();
 }
+/* "Remove" takes the farmer out of every list and picker, but the row itself
+   stays: visits already recorded against them point at it, and deleting it
+   would orphan that history. Managers can put a farmer back from
+   "Show removed farmers". Both need a connection — unlike a visit, this is not
+   something to queue up offline and discover later. */
+function setFarmerActive(id, active) {
+  if (!navigator.onLine) { toast('Connect to change the farmer list'); return; }
+  var f = farmers().find(function (x) { return x.id === id; }) || {};
+  if (!active && !confirm('Remove ' + (f.name || 'this farmer') + ' from the farmer list?\n\n' +
+      'Visits already recorded with them are kept, and you can put them back ' +
+      'from "Show removed farmers".')) return;
+
+  rpc('fs_set_farmer_active', { p_token: S.token, p_farmer_id: id, p_active: active })
+    .then(function (res) {
+      var kept = res && Number(res.visits_kept) ? ' · ' + res.visits_kept + ' visit(s) kept' : '';
+      toast((res && res.name ? res.name : 'Farmer') + (active ? ' restored' : ' removed') + kept);
+      return refreshBoot();                       // the farmer list comes from the server
+    })
+    .then(function () {
+      var v = $('#view');
+      if (v && (location.hash || '').indexOf('/farmers') !== -1) {
+        v.innerHTML = viewFarmers(); bindFarmers();
+      }
+    })
+    .catch(function (err) { if (!handleAuthError(err)) toast(err.message); });
+}
+
+function showRemovedFarmers() {
+  var box = $('#removedFarmers');
+  if (!box) return;
+  if (!navigator.onLine) { box.innerHTML = '<p class="muted small mt8">Connect to see removed farmers.</p>'; return; }
+  box.innerHTML = '<p class="muted small mt8">Loading…</p>';
+  rpc('fs_inactive_farmers', { p_token: S.token }).then(function (list) {
+    if (!list || !list.length) { box.innerHTML = '<p class="muted small mt8">Nothing has been removed.</p>'; return; }
+    box.innerHTML = '<p class="muted small mt8">' + list.length + ' removed — tap Restore to put one back.</p>' +
+      list.map(function (f) {
+        return '<div class="site-item"><span class="site-main"><span class="site-name">' + esc(f.name) + '</span>' +
+          '<span class="site-meta">' + esc([f.site, f.village].filter(Boolean).join(' · ')) +
+          (Number(f.visits) ? ' · ' + f.visits + ' visit(s) kept' : '') + '</span></span>' +
+          '<button class="btn btn-outline btn-sm" data-restorefarmer="' + f.id + '">Restore</button></div>';
+      }).join('');
+  }).catch(function (err) {
+    if (!handleAuthError(err)) box.innerHTML = '<p class="small" style="color:var(--danger)">' + esc(err.message) + '</p>';
+  });
+}
+
 function registerFarmer(data, done) {
   var name = (data.name || '').trim();
   if (!data.site_id) { toast('Choose a site first'); return; }
   if (name.length < 3) { toast('Enter the farmer\'s full name'); return; }
-  if (!canVisit(data.site_id)) { toast('You can only register farmers at your own station'); return; }
+  // the station lock is a Field Supervisor rule; managers work across all sites
+  // (visitableSites() is empty for them, so canVisit alone would refuse them)
+  if (!isManager() && !canVisit(data.site_id)) {
+    toast('You can only register farmers at your own station'); return;
+  }
   var reg = {
     id: data.id || uuid(), site_id: Number(data.site_id), name: name,
     village: (data.village || '').trim() || null,
@@ -1809,6 +2139,9 @@ function registerFarmer(data, done) {
     phone: (data.phone || '').trim() || null,
     state: 'queued', created_at: new Date().toISOString(), updated_at: new Date().toISOString()
   };
+  ['production', 'field_size', 'crops', 'system'].forEach(function (k) {
+    if (data[k] !== undefined) reg[k] = (data[k] || '').trim() || null;
+  });
   idb.put('farmers', reg).then(function () {
     var i = S.regQueue.findIndex(function (r) { return r.id === reg.id; });
     if (i >= 0) S.regQueue[i] = reg; else S.regQueue.push(reg);
@@ -2311,8 +2644,12 @@ document.addEventListener('visibilitychange', function () {
   if (S.token) syncAll();
 });
 
-loadQueue().catch(function () {}).then(stampQueuedFarmerNames).then(function () {
+loadQueue().catch(function () {})
+  .then(requeuePreRebuildSyncs)
+  .then(stampQueuedFarmerNames)
+  .then(function () {
   if (!location.hash) location.hash = S.token ? '#/home' : '#/login';
+  bindSwipeActions();
   render();
   if (S.token) {
     // refresh cached data, then re-render only the content view — a full
