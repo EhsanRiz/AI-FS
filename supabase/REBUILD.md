@@ -27,9 +27,18 @@ something by hand, commit the SQL in the same change.
 | 2 | `schema_v4_v9.sql` | `fs_farmers`, roles, register/edit, drill-downs, progress |
 | 3 | `2026-08_relink_queued_visits.sql` | current `fs_submit_visit` (supersedes the one in step 2) |
 | 4 | `schema_v10_manager_edit.sql` | manager visit corrections (`fs_update_visit`), `fs_visit_edits` audit log, in-app role changes |
-| 5 | *account seed* | the 21 accounts — **not in the repo**, see below |
-| 6 | `2026-08_farmer_list_update.sql` | the 344 profiled farmers |
-| 7 | `2026-08_promote_mantsatsi.sql` | Mantsatsi viewer → manager (no-op once applied) |
+| 5 | `schema_v11_delete_visit.sql` | per-field visit corrections, visit delete |
+| 6 | `schema_v12_profiled_farmers_manager_only.sql` | pre-loaded farmers editable by managers only |
+| 7 | `schema_v13_manager_farmer_admin.sql` | manager farmer admin — add, remove (deactivate), restore |
+| 8 | `schema_v14_departure_alerts.sql` | deactivated-account login alerts (`fs_login_alerts`, email via pg_net + Vault) |
+| 9 | *account seed* | the 21 accounts — **not in the repo**, see below |
+| 10 | `2026-08_farmer_list_update.sql` | the 344 profiled farmers |
+| 11 | `2026-08_promote_mantsatsi.sql` | Mantsatsi viewer → manager (no-op once applied) |
+| 12 | `2026-11_deactivate_mantsatsi.sql` | Mantsatsi deactivated on leaving 4D (Nov 2026) |
+
+After step 8, store the Resend API key once so the alerts can email
+`info@4dcs.co.za` (see the header of `schema_v14_departure_alerts.sql`):
+`select vault.create_secret('<API KEY>', 'fs_alert_resend_key');`
 
 Then point the app at the new project — `SUPABASE_URL` and
 `SUPABASE_ANON_KEY` at the top of `app.js` — and bump the cache version

@@ -86,7 +86,11 @@ delete from fs_farmers where source = 'fs_registered';
 
 Managers do this in-app (Dashboard → Field team): add/deactivate members,
 reset PINs, and change roles (the Role button; the server refuses changing
-your own role, so a team is never left managerless by accident). To reset a
+your own role, so a team is never left managerless by accident). Deactivating
+an account also invalidates its existing sessions, and any later sign-in
+attempt on it is logged in `fs_login_alerts` and emailed to `info@4dcs.co.za`
+(Resend key in Vault — see `supabase/schema_v14_departure_alerts.sql`); the
+person still sees only the generic "Invalid name/phone or PIN". To reset a
 PIN in SQL instead:
 
 ```sql
