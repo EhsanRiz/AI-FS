@@ -867,7 +867,13 @@ function syncAll(manual) {
   }
   S.syncing = true;
   updateNetDot();
-  return loadQueue().then(function () {
+  // A visit sent without its farmer_name stamp loses its re-link key for
+  // good, so every send waits for the startup queue preparation and then
+  // re-stamps the fresh snapshot it is about to send.
+  return (queueReady || Promise.resolve())
+    .then(loadQueue)
+    .then(stampQueuedFarmerNames)
+    .then(function () {
     var chain = Promise.resolve();
     var okCount = 0, failCount = 0;
     // farmer registrations sync first so visits referencing them don't bounce
@@ -2644,10 +2650,12 @@ document.addEventListener('visibilitychange', function () {
   if (S.token) syncAll();
 });
 
-loadQueue().catch(function () {})
+var queueReady = loadQueue().catch(function () {})
   .then(requeuePreRebuildSyncs)
   .then(stampQueuedFarmerNames)
-  .then(function () {
+  .catch(function () {});
+
+queueReady.then(function () {
   if (!location.hash) location.hash = S.token ? '#/home' : '#/login';
   bindSwipeActions();
   render();

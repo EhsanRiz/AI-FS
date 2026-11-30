@@ -32,11 +32,16 @@ async function bootWith(page, boot) {
   }, boot);
 }
 
+/* Seeds the visit and returns it as stored at that instant. The page is a
+   live app that may stamp and sync the record at any moment, so a caller
+   that wants to see the pre-stamp state must use the returned snapshot —
+   a separate read-back later races the app. */
 async function seedQueuedVisit(page, rec) {
-  await page.evaluate(async r => {
+  return page.evaluate(async r => {
     r.updated_at = new Date().toISOString();
     r.submitted_at = new Date().toISOString();
     await idb.put('visits', r);
+    return (await idb.all('visits')).find(x => x.id === r.id);
   }, rec);
 }
 
@@ -48,10 +53,10 @@ test.describe('a phone carrying work from before the rebuild', () => {
     async ({ page, submissions }) => {
       await bootWith(page, BOOT);              // pre-rebuild cache, old uuids
       await page.goto('/index.html#/queue');
-      await seedQueuedVisit(page, QUEUED_VISIT);
+      const seeded = await seedQueuedVisit(page, QUEUED_VISIT);
 
       // the record as the phone has been holding it: an id, and no name
-      expect((await storedVisit(page)).farmer_name).toBeUndefined();
+      expect(seeded.farmer_name).toBeUndefined();
 
       await page.reload();                     // next time the FS opens the app
       await page.waitForFunction(async id =>
