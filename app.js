@@ -913,6 +913,9 @@ function bindLogin() {
     if (!phone || !pin) { $('#loginError').innerHTML = '<div class="error-box">Enter your name and PIN.</div>'; return; }
     busy = true; $('#btnLogin').disabled = true; $('#btnLogin').textContent = 'Signing in…';
     rpc('fs_login', { p_phone: phone, p_pin: pin }).then(function (res) {
+      // v11: some refusals arrive as data so the server can commit its
+      // sign-in alert log (a raised error would roll it back)
+      if (res && res.error) throw new Error(res.error);
       S.token = res.token; S.me = res.supervisor;
       localStorage.setItem('fsm_token', res.token);
       localStorage.setItem('fsm_me', JSON.stringify(res.supervisor));
