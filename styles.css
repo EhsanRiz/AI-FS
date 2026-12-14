@@ -452,3 +452,37 @@ button.nudge { font:inherit; cursor:pointer; }
   /* no touch here, so the row exposes its actions on hover instead */
   .swipe-wrap:hover .act-row.swipeable { transform: translateX(-160px); }
 }
+
+/* ---- v15: decision support ---- */
+.mb8 { margin-bottom: 8px; }
+.mt4 { margin-top: 4px; }
+.dash-meta {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+  font-size: 12.5px; color: var(--grey); font-weight: 700; margin-bottom: 10px;
+}
+.dash-meta.stale { background: #fdf3e0; color: #92600a; border: 1px solid #f3dfb6; border-radius: 12px; padding: 8px 12px; }
+.delta { font-size: 11.5px; font-weight: 700; white-space: nowrap; }
+.delta.up { color: var(--ok); }
+.delta.down { color: var(--danger); }
+.delta.flat { color: var(--grey); }
+.fc-row { display: flex; gap: 10px; padding: 8px 0; border-top: 1px solid #f0eee8; font-size: 13px; }
+.fc-k { flex: 0 0 112px; font-weight: 700; color: var(--forest-dark); }
+.fc-v { flex: 1; }
+.sort-select { width: auto; font-size: 12.5px; padding: 6px 8px; }
+.score-row { padding: 10px 10px 10px 12px; border-radius: 12px; border: 1px solid var(--line); border-left-width: 4px; margin-top: 8px; cursor: pointer; }
+.score-row.s-act { border-left-color: var(--danger); }
+.score-row.s-watch { border-left-color: var(--warn); }
+.score-row.s-ok { border-left-color: var(--ok); }
+.score-row.s-off { border-left-color: #d6d3cb; opacity: .7; }
+.score-metrics { display: flex; flex-wrap: wrap; gap: 4px 12px; font-size: 12.5px; color: var(--grey); margin-top: 4px; }
+.score-metrics b { color: var(--dark); }
+.score-why { font-size: 12.5px; color: #92600a; margin-top: 4px; font-weight: 700; }
+.s-act .score-why { color: #991b1b; }
+.cstack { width: 100%; max-width: 34px; display: flex; flex-direction: column; border-radius: 4px 4px 0 0; overflow: hidden; }
+.cstack.partial { opacity: .55; }
+.site-cov { padding: 6px 0; border-bottom: 1px solid #f0eee8; cursor: pointer; }
+.site-cov-why { padding-left: 100px; }
+@media (max-width: 420px) { .site-cov-why { padding-left: 0; } .fc-k { flex-basis: 92px; } }
+.cols-dense { gap: 3px; }
+.cols-dense .col { min-width: 0; }
+.cols-dense .cl { font-size: 9.5px; overflow: visible; }

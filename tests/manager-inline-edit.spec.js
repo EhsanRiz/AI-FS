@@ -154,22 +154,29 @@ test.describe('swiping a visit row', () => {
     async ({ page }) => {
       const patches = [];
       await asManager(page, patches);
+      // the dashboard lists the same visit; let it settle, then work only on
+      // the row this test inserts (the last one), never the dashboard's copy
+      await page.waitForSelector('#dashBody .card');
       await page.evaluate(v => {
         document.body.insertAdjacentHTML('beforeend', actRowHTML(v));
       }, ACTIVITY.visits[0]);
+      const del = page.locator('[data-swipedel]').last();
 
       // the actions sit behind the row until it is swiped, so reveal them first
-      await page.evaluate(() => document.querySelector('.act-row.swipeable').classList.add('swiped'));
+      await page.evaluate(() => {
+        const rows = document.querySelectorAll('.act-row.swipeable');
+        rows[rows.length - 1].classList.add('swiped');
+      });
 
       let asked = '';
       page.on('dialog', d => { asked = d.message(); d.dismiss(); });
-      await page.click('[data-swipedel]');
+      await del.click();
       await expect.poll(() => asked).toContain('archived');
       expect(patches).toEqual([]);               // dismissed: nothing sent
 
       page.removeAllListeners('dialog');
       page.on('dialog', d => d.accept());
-      await page.click('[data-swipedel]');
+      await del.click();
       await expect.poll(() => patches.length).toBeGreaterThan(0);
       expect(patches[0].p_visit_id).toBe(VISIT_ID);
     });

@@ -31,6 +31,7 @@ something by hand, commit the SQL in the same change.
 | 6 | `schema_v12_profiled_farmers_manager_only.sql` | pre-loaded farmers editable by managers only |
 | 7 | `schema_v13_manager_farmer_admin.sql` | manager farmer admin — add, remove (deactivate), restore |
 | 8 | `schema_v14_departure_alerts.sql` | deactivated-account login alerts (`fs_login_alerts`, email via pg_net + Vault) |
+| 8a | `schema_v15_insights.sql` | decision insights (`fs_insights`) and visit export (`fs_export_visits`) — full-history dashboard figures, dated by fieldwork |
 | 9 | *account seed* | the 21 accounts — **not in the repo**, see below |
 | 10 | `2026-08_farmer_list_update.sql` | the 344 profiled farmers |
 | 11 | `2026-08_promote_mantsatsi.sql` | Mantsatsi viewer → manager (no-op once applied) |
