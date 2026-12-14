@@ -26,6 +26,8 @@
 -- says so on screen.
 --
 -- Apply after schema_v14_departure_alerts.sql (see REBUILD.md run order).
+--
+-- Applied to project AI-FS on 2026-12-14 as migration fs_v15_insights.
 -- =============================================================================
 
 begin;
