@@ -989,6 +989,7 @@ function doLogout(expired) {
   localStorage.removeItem('fsm_token');
   localStorage.removeItem('fsm_me');
   localStorage.removeItem('fsm_boot');
+  localStorage.removeItem(DASH_CACHE_KEY);   // programme data stays off a signed-out phone
   S.token = null; S.me = null; S.boot = null;
   location.hash = '#/login';
   render();
@@ -1261,14 +1262,34 @@ function statModal(key) {
             '<span class="hbar-val">' + (x.ai_visits || 0) + ' of ' + (x.visits || 0) + ' ›</span></div>';
         }).join(''));
   } else if (key === 'issues') {
-    var list = (act && act.visits ? act.visits.filter(function (v) { return v.issue; }).slice(0, 10) : []);
+    var ins = S._ins;
+    var list = (ins && ins.issues && ins.issues.recent) ? ins.issues.recent
+      : (act && act.visits ? act.visits.filter(function (v) { return v.issue; }).map(function (v) {
+          return { id: v.id, issue: v.issue, site: v.site, supervisor: v.supervisor, at: v.synced_at };
+        }) : []);
+    var bySite = ((ins && ins.sites) || []).filter(function (x) { return Number(x.issues); })
+      .sort(function (a, b) { return b.issues - a.issues; });
     showModal('Issues logged', list.length
-      ? '<p class="muted small">Tap an issue for the full visit.</p>' + list.map(function (v) {
-          return '<div class="queue-item act-row" data-visit="' + v.id + '"><b>' + esc2(v.site) + '</b> · ' + esc2(v.supervisor) + ' · ' + fmtWhen(v.synced_at) +
+      ? (bySite.length ? '<p class="muted small">Where issues come from (all time):</p>' +
+          miniTable(bySite.slice(0, 6).map(function (x) { return [esc2(x.sub_area), x.issues]; })) +
+          '<h3 class="mt12">Latest</h3>' : '') +
+        '<p class="muted small">Tap an issue for the full visit.</p>' + list.slice(0, 15).map(function (v) {
+          return '<div class="queue-item act-row" data-visit="' + v.id + '"><b>' + esc2(v.site) + '</b> · ' + esc2(v.supervisor) + ' · ' + fmtWhen(v.at) +
             '<div class="small" style="color:var(--danger)">' + esc2(v.issue) + '</div></div>';
         }).join('')
       : '<p class="muted small">Issues reported by Field Supervisors during visits appear here.' +
         (t.issues ? ' Total so far: <b>' + t.issues + '</b>.' : '') + '</p>');
+  } else if (key === 'sites_idle') {
+    var idle = ((S._ins && S._ins.sites) || []).filter(function (x) {
+      return Number(x.farmers_total) && x.last_fieldwork_at && daysSince(x.last_fieldwork_at) >= DECIDE.ACT_NO_FIELDWORK_DAYS;
+    }).sort(function (a, b) { return daysSince(b.last_fieldwork_at) - daysSince(a.last_fieldwork_at); });
+    showModal('Sites gone quiet', '<p class="muted small">Sites with farmers where no fieldwork has happened for ' +
+      DECIDE.ACT_NO_FIELDWORK_DAYS + '+ days. Tap a site for its farmers and supervisor.</p>' +
+      idle.map(function (x) {
+        return '<div class="hbar-row act-row" data-siteprofile="' + x.site_id + '">' +
+          '<span class="hbar-label" style="flex:1">' + esc2(x.sub_area) + '</span>' +
+          '<span class="hbar-val">' + daysSince(x.last_fieldwork_at) + 'd ago ›</span></div>';
+      }).join(''));
   } else if (key === 'farms') {
     showModal('Validation farms', '<p class="muted small">A farm is complete when all 21 readings (7 parameters × 3 replicates) exist.</p>' +
       miniTable(sites2.filter(function (x) { return x.is_validation_site; })
@@ -1298,10 +1319,10 @@ function statModal(key) {
           (tm.station ? ' <span class="muted small">· ' + esc2(tm.station) + '</span>' : '') + '</span>' +
           '<span class="hbar-val">' + (sp.last_synced_at ? daysSince(sp.last_synced_at) + 'd ago' : '—') + ' ›</span></div>';
       }).join(''));
-  } else if (key === 'flags') {
+  } else if (key === 'flags' || key === 'quality') {
     var fl = ((S._act || {}).visits || []).filter(function (v) { return v.gps_flag || Number(v.out_of_range); }).slice(0, 10);
     showModal('Data-quality flags', fl.length
-      ? '<p class="muted small">Tap a row for the full visit.</p>' + fl.map(function (v) {
+      ? '<p class="muted small">Most recent flagged visits. Tap a row for the full visit.</p>' + fl.map(function (v) {
         var why = [];
         if (v.gps_lat == null) why.push('no GPS');
         else if (v.gps_flag) why.push(fmtDist(v.distance_from_site_m) + ' from site');
@@ -2378,23 +2399,497 @@ function viewDash() {
   return '<div id="dashBody"><div class="card"><p class="muted">Loading dashboard…' +
     (navigator.onLine ? '' : ' (offline — showing nothing new)') + '</p></div></div>';
 }
+// The last good dashboard payload is kept on the device, so a manager in a
+// meeting room with no signal still sees real numbers — clearly dated — rather
+// than a blank screen, and a slow refresh never hides what was already known.
+var DASH_CACHE_KEY = 'fsm_dash';
+function readDashCache() {
+  var c = readJSON(DASH_CACHE_KEY);
+  return (c && c.prog && c.act && S.me && c.me === S.me.id) ? c : null;
+}
+function writeDashCache(prog, act, ins) {
+  try {
+    localStorage.setItem(DASH_CACHE_KEY, JSON.stringify({
+      me: S.me && S.me.id, at: new Date().toISOString(), prog: prog, act: act, ins: ins
+    }));
+  } catch (e) { /* storage full: the live dashboard still works */ }
+}
+// fs_insights is optional: until schema_v15_insights.sql is applied the
+// dashboard falls back to estimates from the recent-activity feed and says so.
+function fetchInsights() {
+  return rpc('fs_insights', { p_token: S.token, p_weeks: 12 }, { tries: 2 }).catch(function (err) {
+    if (err && err.isAuth) throw err;
+    return { _unavailable: (err && err.status === 404) ? 'missing' : 'error' };
+  });
+}
 function bindDash() {
   $('#btnLogout').onclick = confirmLogout;
+  var cached = readDashCache();
+  if (cached) renderDash(cached.prog, cached.act, cached.ins, { at: cached.at, refreshing: navigator.onLine });
   if (!navigator.onLine) {
-    $('#dashBody').innerHTML = '<div class="info-box">The dashboard needs a connection.</div>';
+    if (!cached) $('#dashBody').innerHTML = '<div class="info-box">The dashboard needs a connection the first time it opens on this device.</div>';
+    else renderDash(cached.prog, cached.act, cached.ins, { at: cached.at, offline: true });
     return;
   }
   Promise.all([
     rpc('fs_progress', { p_token: S.token }),
-    rpc('fs_activity', { p_token: S.token })
+    rpc('fs_activity', { p_token: S.token }),
+    fetchInsights()
   ]).then(function (res) {
-    renderDash(res[0], res[1]);
+    writeDashCache(res[0], res[1], res[2]);
+    renderDash(res[0], res[1], res[2], { at: new Date().toISOString() });
   }).catch(function (err) {
     if (handleAuthError(err)) return;
     var el = $('#dashBody');
-    if (el) el.innerHTML = '<div class="error-box">' + esc(err.message) + '</div>';
+    if (!el) return;
+    if (cached) renderDash(cached.prog, cached.act, cached.ins, { at: cached.at, error: err.message });
+    else {
+      el.innerHTML = '<div class="error-box">' + esc(err.message) +
+        '</div><button class="btn btn-outline btn-block mt8" data-refresh="1">Try again</button>';
+      el.onclick = function (e) { if (e.target.closest('[data-refresh]')) bindDash(); };
+    }
   });
 }
+/* ------------------------------------------------------ decision support -- */
+// Thresholds behind the team scorecard. Kept together so the programme can
+// tune them in one place; each one is shown to the manager as a plain reason,
+// never as an unexplained colour.
+var DECIDE = {
+  ACT_NO_FIELDWORK_DAYS: 14,    // no fieldwork for two weeks: follow up now
+  WATCH_NO_FIELDWORK_DAYS: 7,
+  ACT_FLAG_RATE: 0.30,          // share of visits with a GPS/reading problem
+  WATCH_FLAG_RATE: 0.15,
+  MIN_VISITS_FOR_RATES: 5,      // rates on fewer visits are noise
+  WATCH_PACE_RATIO: 0.5,        // below half the team's median 4-week visits
+  WATCH_SYNC_LAG_H: 72,         // typically syncs 3+ days after the fieldwork
+  LAPSED_DAYS: 42               // engaged farmer not seen for 6 weeks (server-side)
+};
+
+// When the fieldwork happened: the phone's clock, but never later than when
+// the server received it (matches fs_visit_flags in schema_v15).
+function fieldworkTime(v) {
+  var synced = new Date(v.synced_at).getTime();
+  var own = v.started_at || v.submitted_at;
+  var t = own ? new Date(own).getTime() : synced;
+  return isNaN(t) ? synced : (isNaN(synced) ? t : Math.min(t, synced));
+}
+function pct(n, d) { return d ? Math.round(Number(n) * 100 / Number(d)) : null; }
+function median(arr) {
+  var a = arr.filter(function (x) { return x != null && !isNaN(x); }).map(Number).sort(function (x, y) { return x - y; });
+  if (!a.length) return null;
+  var m = Math.floor(a.length / 2);
+  return a.length % 2 ? a[m] : (a[m - 1] + a[m]) / 2;
+}
+function mondayOf(d) {
+  var x = new Date(d.getFullYear(), d.getMonth(), d.getDate());
+  x.setDate(x.getDate() - ((x.getDay() + 6) % 7));
+  return x;
+}
+function ymd(d) {
+  return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+}
+
+// Until schema_v15 is applied, build the same shape from what the app already
+// has: totals from fs_progress, the rest from the latest ≤200 visits. Marked
+// approx so the screen can say how far to trust it.
+function insightsFromActivity(prog, act) {
+  var now = Date.now(), DAY = 86400000;
+  var visits = (act && act.visits) || [];
+  var capped = visits.length >= 200;
+  var thisMon = mondayOf(new Date());
+  var weekly = [];
+  for (var i = 11; i >= 0; i--) {
+    var wk = new Date(thisMon); wk.setDate(wk.getDate() - i * 7);
+    weekly.push({ wk: ymd(wk), _t: wk.getTime(), visits: 0, ai_visits: 0, flagged: 0, readings: 0, new_farmers: null });
+  }
+  var flagged = function (v) { return !!(v.gps_flag || Number(v.out_of_range)); };
+  visits.forEach(function (v) {
+    var t = fieldworkTime(v);
+    for (var j = weekly.length - 1; j >= 0; j--) {
+      if (t >= weekly[j]._t) {
+        var w = weekly[j];
+        w.visits++; if (v.ai_administered) w.ai_visits++; if (flagged(v)) w.flagged++;
+        if (v.farm) w.readings += Number(v.readings_count || 0);
+        break;
+      }
+    }
+  });
+  var bySup = {};
+  visits.forEach(function (v) { (bySup[v.supervisor] = bySup[v.supervisor] || []).push(v); });
+  var team = (act && act.team) || [];
+  var sups = (prog.supervisors || []).map(function (sp) {
+    var mine = bySup[sp.name] || [];
+    var in28 = mine.filter(function (v) { return now - fieldworkTime(v) < 28 * DAY; });
+    var prev28 = mine.filter(function (v) { var a = now - fieldworkTime(v); return a >= 28 * DAY && a < 56 * DAY; });
+    var days = {};
+    in28.forEach(function (v) { days[ymd(new Date(fieldworkTime(v)))] = 1; });
+    var tm = team.find(function (m) { return m.id === sp.id; }) || {};
+    var last = mine.length ? Math.max.apply(null, mine.map(fieldworkTime)) : null;
+    return {
+      id: sp.id, name: sp.name, username: sp.username, active: sp.active, station: tm.station || null,
+      visits: Number(sp.visits || 0), visits_7d: Number(sp.visits_7d || 0),
+      visits_28d: in28.length, visits_prev_28d: capped ? null : prev28.length,
+      active_days_28d: Object.keys(days).length,
+      ai_visits: Number(sp.ai_visits || 0),
+      flagged: mine.filter(flagged).length, _rate_base: mine.length,
+      issues: Number(sp.issues || 0),
+      median_lag_h: median(mine.map(function (v) { return (new Date(v.synced_at).getTime() - fieldworkTime(v)) / 3600000; })),
+      last_fieldwork_at: last ? new Date(last).toISOString() : (sp.last_synced_at || null),
+      last_synced_at: sp.last_synced_at,
+      station_farmers: null, station_engaged: null
+    };
+  });
+  var t = prog.totals || {};
+  var siteRows = (prog.sites || []).map(function (ps) {
+    var mine = visits.filter(function (v) { return v.site === ps.sub_area; });
+    var last = mine.length ? Math.max.apply(null, mine.map(fieldworkTime)) : null;
+    return {
+      site_id: ps.site_id, sub_area: ps.sub_area, district: ps.district, is_validation_site: ps.is_validation_site,
+      farmers_total: Number(ps.farmers_total || 0), farmers_engaged: Number(ps.farmers_engaged || 0),
+      farmers_lapsed: null,
+      visits_28d: mine.filter(function (v) { return now - fieldworkTime(v) < 28 * DAY; }).length,
+      issues: Number(ps.issues || 0),
+      last_fieldwork_at: last ? new Date(last).toISOString() : (ps.last_visit_at || null)
+    };
+  });
+  return {
+    approx: true, capped: capped,
+    weeks: 12, weekly: weekly,
+    quality: {
+      visits: visits.length, flagged: visits.filter(flagged).length,
+      gps_missing: visits.filter(function (v) { return v.gps_lat == null; }).length,
+      gps_far: visits.filter(function (v) { return Number(v.distance_from_site_m) > GPS_FLAG_M; }).length,
+      out_of_range: visits.filter(function (v) { return Number(v.out_of_range); }).length,
+      no_photo: visits.filter(function (v) { return !Number(v.photos); }).length,
+      no_farmer: visits.filter(function (v) { return !v.farmer; }).length,
+      ai_unanswered: visits.filter(function (v) { return v.ai_administered == null; }).length,
+      median_lag_h: median(visits.map(function (v) { return (new Date(v.synced_at).getTime() - fieldworkTime(v)) / 3600000; }))
+    },
+    coverage: { farmers: Number(t.farmers || 0), engaged: Number(t.farmers_engaged || 0), new_28d: null, new_prev_28d: null, lapsed: null },
+    issues: {
+      total: Number(t.issues || 0),
+      last_28d: visits.filter(function (v) { return v.issue && now - fieldworkTime(v) < 28 * DAY; }).length,
+      recent: visits.filter(function (v) { return v.issue; }).slice(0, 25).map(function (v) {
+        return { id: v.id, issue: v.issue, at: new Date(fieldworkTime(v)).toISOString(), site: v.site, supervisor: v.supervisor };
+      })
+    },
+    supervisors: sups,
+    sites: siteRows,
+    validation: null
+  };
+}
+
+// One Field Supervisor's standing, with the reasons behind it.
+function fsStatus(sp, teamMedian28) {
+  if (sp.active === false) return { level: 'off', reasons: ['Account deactivated'] };
+  var r = { act: [], watch: [] };
+  if (!Number(sp.visits)) return { level: 'act', reasons: ['No synced visits yet'] };
+  var d = daysSince(sp.last_fieldwork_at);
+  if (d != null && d >= DECIDE.ACT_NO_FIELDWORK_DAYS) r.act.push('No fieldwork for ' + d + ' days');
+  else if (d != null && d >= DECIDE.WATCH_NO_FIELDWORK_DAYS) r.watch.push('No fieldwork for ' + d + ' days');
+  var base = sp._rate_base != null ? sp._rate_base : Number(sp.visits);
+  if (base >= DECIDE.MIN_VISITS_FOR_RATES) {
+    var fr = Number(sp.flagged || 0) / base;
+    if (fr >= DECIDE.ACT_FLAG_RATE) r.act.push(Math.round(fr * 100) + '% of visits have GPS or reading problems');
+    else if (fr >= DECIDE.WATCH_FLAG_RATE) r.watch.push(Math.round(fr * 100) + '% of visits have GPS or reading problems');
+  }
+  if (teamMedian28 >= 4 && Number(sp.visits_28d) < teamMedian28 * DECIDE.WATCH_PACE_RATIO && !(d >= DECIDE.ACT_NO_FIELDWORK_DAYS)) {
+    r.watch.push(sp.visits_28d + ' visits in 4 weeks vs team median ' + Math.round(teamMedian28));
+  }
+  if (sp.median_lag_h != null && sp.median_lag_h >= DECIDE.WATCH_SYNC_LAG_H) {
+    r.watch.push('Visits usually reach the server ' + Math.round(sp.median_lag_h / 24) + ' days after fieldwork');
+  }
+  if (r.act.length) return { level: 'act', reasons: r.act.concat(r.watch) };
+  if (r.watch.length) return { level: 'watch', reasons: r.watch };
+  return { level: 'ok', reasons: [] };
+}
+var STATUS_META = {
+  act:   { label: 'Follow up', chip: 'red',  rank: 0 },
+  watch: { label: 'Watch',     chip: 'gold', rank: 1 },
+  ok:    { label: 'On track',  chip: '',     rank: 2 },
+  off:   { label: 'Inactive',  chip: 'grey', rank: 3 }
+};
+
+// "At this pace…" — how long the remaining work takes at the last 4 weeks' rate.
+function paceForecast(remaining, per4Weeks) {
+  if (remaining == null || per4Weeks == null) return null;
+  if (remaining <= 0) return { done: true };
+  var perWeek = per4Weeks / 4;
+  if (!perWeek) return { stalled: true, remaining: remaining };
+  var weeks = Math.ceil(remaining / perWeek);
+  var by = new Date(Date.now() + weeks * 7 * 86400000);
+  return { weeks: weeks, perWeek: perWeek, remaining: remaining, by: by };
+}
+function forecastText(f, noun) {
+  if (!f) return '';
+  if (f.done) return 'All ' + noun + ' done.';
+  if (f.stalled) return '<b>Stalled</b> — none in the last 4 weeks; ' + f.remaining + ' ' + noun + ' remain.';
+  return f.remaining + ' ' + noun + ' remain · ~' + (f.perWeek >= 10 ? Math.round(f.perWeek) : f.perWeek.toFixed(1)) +
+    '/week · <b>~' + f.weeks + ' week' + (f.weeks === 1 ? '' : 's') + '</b> (' +
+    f.by.toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' }) + ')';
+}
+
+function sumWeeks(weekly, from, to, key) {
+  return weekly.slice(from, to).reduce(function (a, w) { return a + Number(w[key] || 0); }, 0);
+}
+function deltaHTML(cur, prev, betterUp, unit) {
+  if (prev == null || cur == null) return '';
+  var d = cur - prev;
+  if (!d) return '<span class="delta flat">± 0' + (unit || '') + '</span>';
+  var good = betterUp ? d > 0 : d < 0;
+  return '<span class="delta ' + (good ? 'up' : 'down') + '">' + (d > 0 ? '▲ ' : '▼ ') + Math.abs(d) + (unit || '') + '</span>';
+}
+function pulseTile(num, label, delta, key) {
+  return '<div class="stat' + (key ? ' stat-click" data-modal="' + key + '"' : '"') + '>' +
+    (key ? '<span class="stat-i">i</span>' : '') +
+    '<div class="num">' + esc(num) + '</div><div class="lbl">' + esc(label) + '</div>' +
+    (delta ? '<div class="small mt4">' + delta + '</div>' : '') + '</div>';
+}
+
+function decisionBriefHTML(prog, ins) {
+  var w = ins.weekly || [];
+  var n = w.length;
+  // last 4 weeks (current week so far included) vs the 4 before
+  var cur = function (k) { return sumWeeks(w, n - 4, n, k); };
+  var prev = function (k) { return n >= 8 ? sumWeeks(w, n - 8, n - 4, k) : null; };
+  var v1 = cur('visits'), v0 = prev('visits');
+  var ai1 = pct(cur('ai_visits'), v1), ai0 = v0 ? pct(prev('ai_visits'), v0) : null;
+  var cl1 = v1 ? 100 - pct(cur('flagged'), v1) : null, cl0 = v0 ? 100 - pct(prev('flagged'), v0) : null;
+  var cov = ins.coverage || {};
+  var newF = cov.new_28d, newF0 = cov.new_prev_28d;
+
+  var html = '<div class="card"><div class="row spread"><h2>Decision brief</h2>' +
+    '<span class="small muted">last 4 weeks vs previous 4</span></div>' +
+    '<div class="stat-grid">' +
+    pulseTile(v1, 'Visits', deltaHTML(v1, v0, true), 'visits_week') +
+    pulseTile(newF != null ? newF : '—', 'New farmers reached', deltaHTML(newF, newF0, true), 'farmers_engaged') +
+    pulseTile(ai1 != null ? ai1 + '%' : '—', 'AI advisory share', deltaHTML(ai1, ai0, true, ' pts'), 'ai') +
+    pulseTile(cl1 != null ? cl1 + '%' : '—', 'Clean data', deltaHTML(cl1, cl0, true, ' pts'), 'quality') +
+    '</div>';
+
+  // forecasts — only where the rate is measured, never guessed
+  var lines = [];
+  var remainingF = Number(cov.farmers || 0) - Number(cov.engaged || 0);
+  if (Number(cov.farmers)) {
+    var fc = newF != null ? paceForecast(remainingF, newF) : null;
+    lines.push('<div class="fc-row"><span class="fc-k">Farmer coverage</span><span class="fc-v">' +
+      pct(cov.engaged, cov.farmers) + '% engaged (' + cov.engaged + '/' + cov.farmers + ')' +
+      (fc ? '<br>' + forecastText(fc, 'farmers') : '') +
+      (cov.lapsed ? '<br><span class="muted">' + cov.lapsed + ' engaged farmer' + (cov.lapsed === 1 ? '' : 's') +
+        ' not seen for 6+ weeks</span>' : '') + '</span></div>');
+  }
+  var vs = (prog.sites || []).filter(function (s) { return s.is_validation_site; });
+  var vDone = vs.reduce(function (a, s) { return a + Number(s.readings_done || 0); }, 0);
+  var vTarget = vs.reduce(function (a, s) { return a + Number(s.readings_target || 0); }, 0);
+  if (vTarget) {
+    var vRate = ins.validation ? ins.validation.readings_28d : cur('readings');
+    var fv = paceForecast(vTarget - vDone, vRate);
+    lines.push('<div class="fc-row"><span class="fc-k">Soil validation</span><span class="fc-v">' +
+      pct(vDone, vTarget) + '% of readings (' + vDone + '/' + vTarget + ')<br>' + forecastText(fv, 'readings') + '</span></div>');
+  }
+  if (lines.length) html += '<div class="mt12">' + lines.join('') + '</div>';
+  html += '</div>';
+  return html;
+}
+
+function scorecardHTML(ins, sortKey) {
+  var sups = (ins.supervisors || []).slice();
+  var activeSups = sups.filter(function (s) { return s.active !== false; });
+  var med = median(activeSups.map(function (s) { return Number(s.visits_28d || 0); })) || 0;
+  sups.forEach(function (s) { s._st = fsStatus(s, med); });
+  var counts = { act: 0, watch: 0, ok: 0 };
+  sups.forEach(function (s) { if (counts[s._st.level] != null) counts[s._st.level]++; });
+  var sorters = {
+    priority: function (a, b) {
+      return STATUS_META[a._st.level].rank - STATUS_META[b._st.level].rank ||
+        (Number(a.visits_28d) - Number(b.visits_28d)) || a.name.localeCompare(b.name);
+    },
+    visits: function (a, b) { return Number(b.visits_28d) - Number(a.visits_28d); },
+    coverage: function (a, b) {
+      return (pct(a.station_engaged, a.station_farmers) || 0) - (pct(b.station_engaged, b.station_farmers) || 0);
+    },
+    quality: function (a, b) {
+      return (Number(b.flagged) / Math.max(1, b._rate_base || b.visits)) - (Number(a.flagged) / Math.max(1, a._rate_base || a.visits));
+    }
+  };
+  sups.sort(sorters[sortKey] || sorters.priority);
+
+  var html = '<div class="card" id="scorecard"><div class="row spread"><h2>Team scorecard</h2>' +
+    '<select id="scoreSort" class="sort-select" aria-label="Sort team">' +
+    [['priority', 'Needs follow-up first'], ['visits', 'Most visits (4 wk)'], ['coverage', 'Lowest coverage'], ['quality', 'Most data problems']]
+      .map(function (o) { return '<option value="' + o[0] + '"' + (o[0] === sortKey ? ' selected' : '') + '>' + o[1] + '</option>'; }).join('') +
+    '</select></div>' +
+    '<p class="small muted">' + counts.act + ' to follow up · ' + counts.watch + ' to watch · ' + counts.ok + ' on track. ' +
+    'Team median: ' + Math.round(med) + ' visits in 4 weeks. Tap a person for detail.</p>';
+  if (!sups.length) return html + '<p class="muted small">No Field Supervisors yet.</p></div>';
+
+  html += sups.map(function (s) {
+    var m = STATUS_META[s._st.level];
+    var cov = pct(s.station_engaged, s.station_farmers);
+    var base = s._rate_base != null ? s._rate_base : Number(s.visits);
+    var clean = base ? 100 - pct(s.flagged, base) : null;
+    var aiShare = Number(s.visits) ? pct(s.ai_visits, s.visits) : null;
+    var d = daysSince(s.last_fieldwork_at);
+    return '<div class="score-row act-row s-' + s._st.level + '" data-fsprofile="' + s.id + '">' +
+      '<div class="row spread"><span><b>' + esc(s.name) + '</b>' +
+      (s.station ? ' <span class="muted small">· ' + esc(s.station) + '</span>' : '') + '</span>' +
+      '<span class="chip ' + m.chip + '">' + m.label + '</span></div>' +
+      '<div class="score-metrics">' +
+      '<span><b>' + Number(s.visits_28d || 0) + '</b> visits/4wk ' + (s.visits_prev_28d != null ? deltaHTML(Number(s.visits_28d), Number(s.visits_prev_28d), true) : '') + '</span>' +
+      '<span><b>' + Number(s.active_days_28d || 0) + '</b> field days</span>' +
+      (cov != null ? '<span><b>' + cov + '%</b> farmers reached</span>' : '') +
+      (aiShare != null ? '<span><b>' + aiShare + '%</b> AI</span>' : '') +
+      (clean != null ? '<span><b>' + clean + '%</b> clean</span>' : '') +
+      '<span>last fieldwork <b>' + (d == null ? 'never' : d === 0 ? 'today' : d + 'd ago') + '</b></span>' +
+      '</div>' +
+      (s._st.reasons.length ? '<div class="score-why">' + s._st.reasons.map(esc).join(' · ') + '</div>' : '') +
+      '</div>';
+  }).join('');
+  return html + '</div>';
+}
+
+function chartWeeklyInsights(ins) {
+  var w = ins.weekly || [];
+  if (!w.some(function (x) { return Number(x.visits); })) return '<p class="muted small">Chart appears once visits start syncing.</p>';
+  var max = Math.max.apply(null, w.map(function (x) { return Number(x.visits); }));
+  return '<div class="chart-legend">' +
+    '<span class="row" style="gap:6px"><span class="sw" style="background:#006838"></span>AI advisory</span>' +
+    '<span class="row" style="gap:6px"><span class="sw" style="background:#00a0dc"></span>Conventional</span></div>' +
+    '<div class="cols cols-dense">' + w.map(function (x, i) {
+      var d = new Date(x.wk + 'T00:00:00');
+      var label = d.getDate() + ' ' + d.toLocaleDateString(undefined, { month: 'short' });
+      var tot = Number(x.visits), ai = Number(x.ai_visits || 0), rest = tot - ai;
+      var h = tot ? Math.max(6, Math.round(tot / max * 82)) : 2;
+      var current = i === w.length - 1;
+      return '<div class="col" title="Week of ' + label + (current ? ' (so far)' : '') + ': ' + tot + ' visit' + (tot === 1 ? '' : 's') +
+        ', ' + ai + ' AI' + (x.new_farmers != null ? ', ' + x.new_farmers + ' new farmers' : '') + (Number(x.flagged) ? ', ' + x.flagged + ' flagged' : '') + '">' +
+        '<span class="cv">' + (tot || '') + '</span>' +
+        (tot ? '<span class="cstack' + (current ? ' partial' : '') + '" style="height:' + h + 'px">' +
+          (rest ? '<span style="flex:' + rest + ';background:#00a0dc"></span>' : '') +
+          (ai ? '<span style="flex:' + ai + ';background:#006838"></span>' : '') + '</span>'
+             : '<span class="cbar" style="height:2px;background:#eceae3"></span>') +
+        '<span class="cl">' + ((w.length - 1 - i) % 2 ? '&nbsp;' : label) + '</span></div>';
+    }).join('') + '</div>' +
+    '<p class="small muted mt8">Dated by when the fieldwork happened, not when it synced. The last bar is the current week so far.</p>';
+}
+
+function siteCoverageHTML(ins) {
+  var rows = (ins.sites || []).filter(function (s) { return Number(s.farmers_total); }).map(function (s) {
+    s._pct = pct(s.farmers_engaged, s.farmers_total);
+    s._idle = daysSince(s.last_fieldwork_at);
+    return s;
+  }).sort(function (a, b) { return a._pct - b._pct || (b._idle == null ? 1e9 : b._idle) - (a._idle == null ? 1e9 : a._idle); });
+  if (!rows.length) return '';
+  var row = function (s) {
+    var never = Number(s.farmers_total) - Number(s.farmers_engaged);
+    var bits = [];
+    if (never > 0) bits.push(never + ' never visited');
+    if (Number(s.farmers_lapsed)) bits.push(s.farmers_lapsed + ' not seen 6+ wks');
+    bits.push(s._idle == null ? 'no fieldwork yet' : 'last fieldwork ' + (s._idle === 0 ? 'today' : s._idle + 'd ago'));
+    bits.push(Number(s.visits_28d || 0) + ' visits/4wk');
+    return '<div class="act-row site-cov" data-siteprofile="' + s.site_id + '">' +
+      '<div class="hbar-row" style="margin:0"><span class="hbar-label">' + esc(s.sub_area) + '</span>' +
+      '<span class="hbar-track"><span class="hbar-seg" style="background:' + (s._pct < 25 ? 'var(--warn)' : '#006838') + ';width:' + Math.min(100, s._pct) + '%"></span></span>' +
+      '<span class="hbar-val">' + s._pct + '%</span></div>' +
+      '<div class="small muted site-cov-why">' + esc(bits.join(' · ')) + '</div></div>';
+  };
+  var top = rows.slice(0, 5), rest = rows.slice(5);
+  return '<div class="card"><h2>Farmer coverage by site</h2>' +
+    '<p class="small muted">Lowest coverage first — where extra field days will reach the most new farmers. Tap a site for its farmer list.</p>' +
+    top.map(row).join('') +
+    (rest.length ? '<details class="mt8"><summary class="small">Show the other ' + rest.length + ' sites</summary>' + rest.map(row).join('') + '</details>' : '') +
+    '</div>';
+}
+
+function qualityHTML(ins) {
+  var q = ins.quality || {};
+  if (!Number(q.visits)) return '';
+  var clean = 100 - pct(q.flagged, q.visits);
+  var line = function (label, n, hint) {
+    if (!Number(n)) return '';
+    return '<tr><td>' + label + (hint ? '<div class="muted small">' + hint + '</div>' : '') + '</td>' +
+      '<td style="text-align:right;white-space:nowrap"><b>' + n + '</b> <span class="muted small">(' + pct(n, q.visits) + '%)</span></td></tr>';
+  };
+  var rows = line('No GPS fix', q.gps_missing, 'cannot confirm the visit took place on site') +
+    line('GPS more than 500 m from site', q.gps_far) +
+    line('Soil readings out of plausible range', q.out_of_range, 'likely sensor fault or typing error') +
+    line('No farmer linked', q.no_farmer) +
+    line('Advisory type not recorded', q.ai_unanswered) +
+    line('No photo', q.no_photo);
+  return '<div class="card" data-modal="flags"><div class="row spread"><h2>Data quality <span class="small muted">(all time)</span></h2>' +
+    '<span class="chip ' + (clean >= 85 ? '' : clean >= 70 ? 'gold' : 'red') + '">' + clean + '% clean</span></div>' +
+    (rows ? '<table class="dash-table"><tbody>' + rows + '</tbody></table>' : '<p class="small muted">No problems found in ' + q.visits + ' visits.</p>') +
+    (q.median_lag_h != null ? '<p class="small muted mt8">Typical delay from fieldwork to server: <b>' + fmtLag(q.median_lag_h) + '</b>' +
+      (q.p90_lag_h != null ? ' (1 in 10 visits takes ' + fmtLag(q.p90_lag_h) + ' or more)' : '') + '.</p>' : '') +
+    '</div>';
+}
+function fmtLag(h) {
+  h = Number(h);
+  if (h < 1) return 'under an hour';
+  if (h < 48) return Math.round(h) + ' h';
+  return Math.round(h / 24) + ' days';
+}
+
+function dashMetaHTML(meta, ins) {
+  var bits = [];
+  if (meta.at) bits.push('Data as of ' + fmtWhen(meta.at));
+  var cls = 'dash-meta';
+  if (meta.offline) { bits.unshift('Offline'); cls += ' stale'; }
+  else if (meta.error) { bits.unshift('Could not refresh (' + meta.error + ')'); cls += ' stale'; }
+  else if (meta.refreshing) bits.push('refreshing…');
+  var html = '<div class="' + cls + '"><span>' + esc(bits.join(' · ')) + '</span>' +
+    '<span class="row" style="gap:6px">' +
+    (navigator.onLine ? '<button class="btn btn-outline btn-sm" data-refresh="1">Refresh</button>' +
+      '<button class="btn btn-outline btn-sm" data-export="1">Export CSV</button>' : '') +
+    '</span></div>';
+  if (ins && ins.approx) {
+    html += '<div class="info-box small mb8">Trends and the scorecard are <b>estimates from the latest ' +
+      ((S._act && S._act.visits) || []).length + ' visits</b>' + (ins.capped ? ' (older visits are not included)' : '') +
+      '. Apply <code>supabase/schema_v15_insights.sql</code> for full-history figures.</div>';
+  }
+  return html;
+}
+
+// Every visit as a spreadsheet row — for analysis the dashboard does not do.
+function csvCell(v) {
+  if (v == null) return '';
+  if (typeof v === 'string') {
+    if (/^[=+\-@\t\r]/.test(v)) v = "'" + v;          // keep spreadsheets from running it as a formula
+    return /[",\n\r]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v;
+  }
+  return String(v);
+}
+function visitsToCSV(rows) {
+  var base = ['visit_id', 'fieldwork_at', 'synced_at', 'supervisor', 'district', 'rc', 'site', 'farm', 'farmer',
+    'farmer_village', 'farmer_gender', 'advisory', 'issue', 'gps_lat', 'gps_lon', 'gps_accuracy_m',
+    'distance_from_site_m', 'quality_flag', 'readings_out_of_range', 'photos', 'sample_collected', 'sample_id', 'notes'];
+  var rcols = [];
+  PARAMS.forEach(function (p) { for (var i = 1; i <= 3; i++) rcols.push(p.key + '_' + i); });
+  var lines = [base.concat(rcols).join(',')];
+  rows.forEach(function (r) {
+    var rd = r.readings || {};
+    lines.push(base.map(function (k) { return csvCell(r[k]); })
+      .concat(rcols.map(function (k) { return csvCell(rd[k]); })).join(','));
+  });
+  return '﻿' + lines.join('\r\n') + '\r\n';
+}
+function exportVisitsCSV() {
+  toast('Preparing export…');
+  rpc('fs_export_visits', { p_token: S.token }, { timeoutMs: 60000 }).then(function (rows) {
+    rows = rows || [];
+    var blob = new Blob([visitsToCSV(rows)], { type: 'text/csv;charset=utf-8' });
+    var a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = 'fs-visits-' + ymd(new Date()) + '.csv';
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(function () { URL.revokeObjectURL(a.href); }, 5000);
+    toast(rows.length + ' visit' + (rows.length === 1 ? '' : 's') + ' exported');
+  }).catch(function (err) {
+    if (handleAuthError(err)) return;
+    toast(err.status === 404 ? 'Export needs the v15 database update (schema_v15_insights.sql)' : err.message);
+  });
+}
+
 function chartVisitsByFS(prog) {
   var rows = (prog.supervisors || []).filter(function (x) { return x.role === 'supervisor'; })
     .sort(function (a, b) { return (b.visits || 0) - (a.visits || 0); });
@@ -2415,77 +2910,36 @@ function chartVisitsByFS(prog) {
         '<span class="hbar-val">' + x.visits + (ai ? ' (' + ai + ' AI)' : '') + '</span></div>';
     }).join('');
 }
-function chartEngagement(prog) {
-  var rows = (prog.sites || []).filter(function (x) { return Number(x.farmers_total); })
-    .map(function (x) {
-      return { id: x.site_id, name: x.sub_area, e: Number(x.farmers_engaged || 0), t: Number(x.farmers_total),
-               pct: Number(x.farmers_engaged || 0) / Number(x.farmers_total) };
-    }).sort(function (a, b) { return b.pct - a.pct || b.e - a.e; });
-  if (!rows.length) return '<p class="muted small">No farmer data yet.</p>';
-  return rows.map(function (x) {
-    return '<div class="hbar-row act-row" data-siteprofile="' + x.id + '" title="' + esc(x.name) + ': ' + x.e + ' of ' + x.t + ' farmers engaged">' +
-      '<span class="hbar-label">' + esc(x.name) + '</span>' +
-      '<span class="hbar-track"><span class="hbar-seg" style="background:#006838;width:' + Math.min(100, Math.round(x.pct * 100)) + '%"></span></span>' +
-      '<span class="hbar-val">' + x.e + '/' + x.t + '</span></div>';
-  }).join('');
-}
-function chartWeekly(act) {
-  var now = new Date();
-  var weeks = [];
-  for (var i = 7; i >= 0; i--) {
-    var d = new Date(now.getTime() - i * 7 * 86400000);
-    var day = (d.getDay() + 6) % 7;                       // Monday start
-    var start = new Date(d.getFullYear(), d.getMonth(), d.getDate() - day);
-    weeks.push({ start: start, n: 0 });
-  }
-  ((act && act.visits) || []).forEach(function (v) {
-    var t = new Date(v.synced_at).getTime();
-    for (var j = weeks.length - 1; j >= 0; j--) {
-      if (t >= weeks[j].start.getTime()) { weeks[j].n++; break; }
-    }
-  });
-  if (!weeks.some(function (w) { return w.n; })) return '<p class="muted small">Chart appears once visits start syncing.</p>';
-  var max = Math.max.apply(null, weeks.map(function (w) { return w.n; }));
-  return '<div class="cols">' + weeks.map(function (w) {
-    var label = w.start.getDate() + ' ' + w.start.toLocaleDateString(undefined, { month: 'short' });
-    return '<div class="col" title="Week of ' + label + ': ' + w.n + ' visit' + (w.n === 1 ? '' : 's') + '">' +
-      '<span class="cv">' + (w.n || '') + '</span>' +
-      '<span class="cbar" style="height:' + (w.n ? Math.max(6, Math.round(w.n / max * 82)) : 2) + 'px' + (w.n ? '' : ';background:#eceae3') + '"></span>' +
-      '<span class="cl">' + label + '</span></div>';
-  }).join('') + '</div>';
-}
-function renderDash(prog, act) {
+function renderDash(prog, act, insRaw, meta) {
   var el = $('#dashBody'); if (!el) return;
-  S._prog = prog; S._act = act;
+  meta = meta || {};
+  var ins = (insRaw && !insRaw._unavailable && insRaw.weekly) ? insRaw : insightsFromActivity(prog, act);
+  S._prog = prog; S._act = act; S._ins = ins; S._dashArgs = [prog, act, insRaw, meta];
   var canManage = S.me && S.me.role === 'manager';
-  var t = prog.totals, g = prog.targets;
-  var html = '';
+  var t = prog.totals || {}, g = prog.targets || {};
+  var html = dashMetaHTML(meta, ins);
 
-  // recent activity first — latest 5, tap a row for full detail, View all for the rest
-  var allVisits = act.visits || [];
-  html += '<div class="card"><div class="row spread"><h2>Recent activity</h2>' +
-    (allVisits.length > 5 ? '<button class="btn btn-outline btn-sm" id="btnAllActivity">View all (' + allVisits.length + ')</button>' : '') +
-    '</div>' +
-    (allVisits.length ? allVisits.slice(0, 5).map(actRowHTML).join('')
-                      : '<p class="muted small">No synced visits yet.</p>') +
-    '</div>';
-
-  // intelligence strip: at most 4 aggregated, tappable items — never a wall of rows
+  // intelligence strip: at most 5 aggregated, tappable items — never a wall of rows
   var fsAll = (prog.supervisors || []).filter(function (sp) { return sp.role === 'supervisor' && sp.active !== false; });
   var unstarted = fsAll.filter(function (sp) { return !sp.last_synced_at; });
   var inactive = fsAll.filter(function (sp) { return sp.last_synced_at && daysSince(sp.last_synced_at) >= 7; });
-  var flaggedList = (act.visits || []).filter(function (v) { return v.gps_flag || Number(v.out_of_range); });
-  var issueList = (act.visits || []).filter(function (v) { return v.issue; });
+  var q = ins.quality || {};
+  var iss = ins.issues || {};
   var attention = [];
   if (unstarted.length) attention.push(['warn',
     unstarted.length + ' of ' + fsAll.length + ' Field Supervisors have not synced a visit yet', 'fs_unstarted']);
   if (inactive.length) attention.push(['warn',
     inactive.length + ' Field Supervisor' + (inactive.length === 1 ? '' : 's') + ' inactive for 7+ days', 'fs_inactive']);
-  if (flaggedList.length) attention.push(['info',
-    flaggedList.length + ' recent visit' + (flaggedList.length === 1 ? '' : 's') + ' with data-quality flags', 'flags']);
-  if (issueList.length) attention.push(['info',
-    issueList.length + ' issue' + (issueList.length === 1 ? '' : 's') + ' reported — latest: ' +
-    esc(String(issueList[0].issue).slice(0, 50)), 'issues']);
+  var idleSites = (ins.sites || []).filter(function (s) {
+    return Number(s.farmers_total) && s.last_fieldwork_at && daysSince(s.last_fieldwork_at) >= DECIDE.ACT_NO_FIELDWORK_DAYS;
+  });
+  if (idleSites.length) attention.push(['warn',
+    idleSites.length + ' site' + (idleSites.length === 1 ? '' : 's') + ' with no fieldwork for ' + DECIDE.ACT_NO_FIELDWORK_DAYS + '+ days', 'sites_idle']);
+  if (Number(q.flagged)) attention.push(['info',
+    q.flagged + ' of ' + q.visits + ' visits (' + pct(q.flagged, q.visits) + '%) with data-quality flags', 'flags']);
+  if (Number(iss.last_28d) || (iss.recent && iss.recent.length)) attention.push(['info',
+    (Number(iss.last_28d) || 0) + ' issue' + (Number(iss.last_28d) === 1 ? '' : 's') + ' reported in 4 weeks' +
+    (iss.recent && iss.recent.length ? ' — latest: ' + esc(String(iss.recent[0].issue).slice(0, 50)) : ''), 'issues']);
   html += '<div class="card"><h2>Needs attention</h2>' +
     (attention.length
       ? attention.map(function (a) {
@@ -2495,7 +2949,22 @@ function renderDash(prog, act) {
       : '<div class="nudge ok">All good — nothing needs attention right now</div>') +
     '</div>';
 
-  html += '<div class="stat-grid">' +
+  html += decisionBriefHTML(prog, ins);
+  html += scorecardHTML(ins, S._scoreSort || 'priority');
+  html += '<div class="card"><h2>Visits per week</h2>' + chartWeeklyInsights(ins) + '</div>';
+  html += siteCoverageHTML(ins);
+  html += qualityHTML(ins);
+
+  // recent activity — latest 5, tap a row for full detail, View all for the rest
+  var allVisits = act.visits || [];
+  html += '<div class="card"><div class="row spread"><h2>Recent activity</h2>' +
+    (allVisits.length > 5 ? '<button class="btn btn-outline btn-sm" id="btnAllActivity">View all (' + allVisits.length + ')</button>' : '') +
+    '</div>' +
+    (allVisits.length ? allVisits.slice(0, 5).map(actRowHTML).join('')
+                      : '<p class="muted small">No synced visits yet.</p>') +
+    '</div>';
+
+  html += '<h3 class="mt12 mb8">Programme totals (all time)</h3><div class="stat-grid">' +
     stat(t.visits, 'Total visits', 'visits_total') +
     stat((t.farmers_engaged || 0) + '/' + (t.farmers || 0), 'Farmers engaged', 'farmers_engaged') +
     stat(t.ai_visits || 0, 'AI administered', 'ai') +
@@ -2506,9 +2975,7 @@ function renderDash(prog, act) {
     stat(t.farmers || 0, 'Farmers listed', 'farmers_listed') +
     '</div>';
 
-  html += '<div class="card mt12" data-modal="ai"><h2>Visits by Field Supervisor</h2>' + chartVisitsByFS(prog) + '</div>' +
-    '<div class="card" data-modal="farmers_engaged"><h2>Farmer engagement by site</h2>' + chartEngagement(prog) + '</div>' +
-    '<div class="card" data-modal="visits_week"><h2>Visits per week</h2>' + chartWeekly(act) + '</div>';
+  html += '<div class="card mt12" data-modal="ai"><h2>Visits by Field Supervisor (all time)</h2>' + chartVisitsByFS(prog) + '</div>';
 
   // validation site progress
   var vSites = (prog.sites || []).filter(function (s) { return s.is_validation_site; });
@@ -2576,7 +3043,17 @@ function renderDash(prog, act) {
       .catch(function (err) { if (!handleAuthError(err)) toast(err.message); });
   });
   // onclick property: #dashBody persists across bindDash refreshes
+  el.onchange = function (e) {
+    if (e.target.id === 'scoreSort') {
+      S._scoreSort = e.target.value;
+      var sc = $('#scorecard');
+      if (sc) sc.outerHTML = scorecardHTML(S._ins, S._scoreSort);
+    }
+  };
   el.onclick = function (e) {
+    if (e.target.id === 'scoreSort') return;
+    if (e.target.closest && e.target.closest('[data-refresh]')) { bindDash(); return; }
+    if (e.target.closest && e.target.closest('[data-export]')) { exportVisitsCSV(); return; }
     if (e.target.id === 'btnAllActivity') {
       showModal('All activity', (act.visits || []).map(actRowHTML).join(''));
       return;
